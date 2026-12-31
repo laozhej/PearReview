@@ -1,3 +1,4 @@
+// Modified for the personal Pear Review build on 2026-11-17.
 //
 //  FinderSync.swift
 //  FinderOpen
@@ -12,9 +13,9 @@ class FinderOpen: FIFinderSync {
 
     override init() {
         super.init()
-        NSLog("FinderSync() launched from %@", Bundle.main.bundlePath as NSString)
-        // Set the directory URLs that the Finder Sync extension observes
-        FIFinderSyncController.default().directoryURLs = Set([URL(fileURLWithPath: "/")])
+        // Finder supplies the selection. Creating a menu does not require
+        // reading the selected app, enumerating folders or opening any files.
+        FIFinderSyncController.default().directoryURLs = [URL(fileURLWithPath: "/", isDirectory: true)]
     }
 
     override func menu(for menuKind: FIMenuKind) -> NSMenu {
@@ -24,15 +25,15 @@ class FinderOpen: FIFinderSync {
         if menuKind == .contextualMenuForItems {
             // Get the selected items
             if let selectedItemURLs = FIFinderSyncController.default().selectedItemURLs(),
-               selectedItemURLs.count == 1, selectedItemURLs.first?.pathExtension == "app" {
+               selectedItemURLs.count == 1, let item = selectedItemURLs.first, ReviewLink.make(item) != nil {
                 // Add menu item if the selected item is a .app file
-                let menuItem = NSMenuItem(title: String(localized: "Pearcleaner Uninstall"), action: #selector(openInMyApp), keyEquivalent: "")
+                let menuItem = NSMenuItem(title: String(localized: "Open in Pear Review"), action: #selector(openInMyApp), keyEquivalent: "")
                 // Add icon if enabled in main app
                 if UserDefaults.showAppIconInMenu {
                     if let appIcon = NSApp.applicationIconImage {
                         appIcon.size = NSSize(width: 16, height: 16)
                         menuItem.image = appIcon
-                    } else if let fallbackIcon = NSImage(named: "Glass") {
+                    } else if let fallbackIcon = NSImage(systemSymbolName: "doc.text.magnifyingglass", accessibilityDescription: nil) {
                         fallbackIcon.size = NSSize(width: 16, height: 16)
                         menuItem.image = fallbackIcon
                     }
@@ -48,16 +49,8 @@ class FinderOpen: FIFinderSync {
     }
 
     @objc func openInMyApp(_ sender: AnyObject?) {
-        // Get the selected items (files/folders) in Finder
-        guard let selectedItems = FIFinderSyncController.default().selectedItemURLs(), !selectedItems.isEmpty else {
-            return
-        }
-
-        // Consider only the first selected item
-        let firstSelectedItem = selectedItems[0]
-        let path = firstSelectedItem.path
-        NSWorkspace.shared.open(URL(string: "pear://com.alienator88.Pearcleaner?path=\(path)")!)
-
+        guard let items = FIFinderSyncController.default().selectedItemURLs(), items.count == 1,
+              let item = items.first, let link = ReviewLink.make(item) else { return }
+        NSWorkspace.shared.open(link)
     }
-
 }

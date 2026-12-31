@@ -1,3 +1,4 @@
+// Modified for the personal Pear Review build on 2026-12-15.
 //
 //  UndoHistoryManager.swift
 //  Pearcleaner
@@ -6,8 +7,7 @@
 //
 
 import Foundation
-import SwiftUI
-import AlinFoundation
+import Combine
 
 // MARK: - UndoHistoryRecord
 
@@ -39,10 +39,14 @@ struct UndoHistoryRecord: Codable, Identifiable {
         timestamp = try container.decode(Date.self, forKey: .timestamp)
         appName = try container.decode(String.self, forKey: .appName)
         bundleFolderPath = try container.decode(String.self, forKey: .bundleFolderPath)
-        fileCount = try container.decode(Int.self, forKey: .fileCount)
 
         let pairs = try container.decode([[String]].self, forKey: .filePairs)
+        guard !pairs.isEmpty, pairs.allSatisfy({ $0.count == 2 }) else {
+            throw DecodingError.dataCorruptedError(forKey: .filePairs, in: container,
+                                                   debugDescription: "Expected original and Trash paths")
+        }
         filePairs = pairs.map { ($0[0], $0[1]) }
+        fileCount = filePairs.count
     }
 
     func encode(to encoder: Encoder) throws {
@@ -61,138 +65,162 @@ struct UndoHistoryRecord: Codable, Identifiable {
 // MARK: - UndoHistoryManager
 
 @MainActor
-class UndoHistoryManager: ObservableObject {
+final class UndoHistoryManager: ObservableObject {
     static let shared = UndoHistoryManager()
 
-    @Published private(set) var history: [UndoHistoryRecord] = []
+    struct RestoreIssue {
+        let recordID: UUID
+        let appName: String
+        let problem: ReviewedTrashBatch.Restore.Problem
+        let paths: [String]
+    }
 
-    private let maxHistoryCount = 10
+    @Published private var records: [UndoHistoryRecord] = []
+    @Published private(set) var isRestoring = false
+    @Published private(set) var restoreIssue: RestoreIssue?
+    @Published private var unavailable: Set<UUID> = []
+    private var sessionIDs: Set<UUID> = []
     private let historyFileURL: URL
+    private let trashRoot: URL
+    private let maxHistoryCount = 10
 
-    private init() {
-        // Store in Application Support folder
-        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        let pearcleanerDir = appSupport.appendingPathComponent("Pearcleaner")
+    // Keep keyboard undo scoped to this session. History and Cmd-Z consume
+    // the same entries, including the remaining items after a partial restore.
+    var history: [UndoHistoryRecord] { Array(records.prefix(maxHistoryCount)) }
+    var latestUndo: UUID? { records.first { sessionIDs.contains($0.id) }?.id }
 
-        // Create directory if needed
-        try? FileManager.default.createDirectory(at: pearcleanerDir, withIntermediateDirectories: true)
-
-        historyFileURL = pearcleanerDir.appendingPathComponent("UndoHistory.json")
-
-        loadHistory()
+    private convenience init() {
+        let fm = FileManager.default
+        let directory = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Pear Review", isDirectory: true)
+        try? fm.createDirectory(at: directory, withIntermediateDirectories: true)
+        self.init(historyFileURL: directory.appendingPathComponent("UndoHistory.json"),
+                  trashRoot: fm.homeDirectoryForCurrentUser.appendingPathComponent(".Trash", isDirectory: true))
     }
 
-    // MARK: - Public Methods
+    init(historyFileURL: URL, trashRoot: URL) {
+        self.historyFileURL = historyFileURL
+        self.trashRoot = trashRoot
+        if FileManager.default.fileExists(atPath: historyFileURL.path) {
+            do {
+                let decoder = JSONDecoder()
+                decoder.dateDecodingStrategy = .iso8601
+                let data = try Data(contentsOf: historyFileURL)
+                let decoded = try decoder.decode([UndoHistoryRecord].self, from: data)
+                var seen: Set<UUID> = []
+                records = decoded.filter { seen.insert($0.id).inserted && validPaths($0) }
+            } catch {
+                NSLog("Could not read removal history: %@", error.localizedDescription)
+            }
+        }
+    }
 
-    /// Add a new delete operation to history
+    private func validPaths(_ record: UndoHistoryRecord) -> Bool {
+        func absolute(_ path: String) -> URL? {
+            guard path.hasPrefix("/"), !path.contains("\0"),
+                  path.dropFirst().split(separator: "/", omittingEmptySubsequences: false)
+                    .allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }) else { return nil }
+            let url = URL(fileURLWithPath: path, isDirectory: false)
+            // Foundation can shorten /private/tmp and /private/var when
+            // the item is present but leave the same path alone after a move.
+            guard ScanPath.key(url.standardizedFileURL.path) == ScanPath.key(path) else { return nil }
+            return url
+        }
+        guard let folder = absolute(record.bundleFolderPath),
+              ScanPath.key(folder.deletingLastPathComponent().path) == ScanPath.key(trashRoot.path),
+              !record.filePairs.isEmpty else { return false }
+        return record.filePairs.allSatisfy { pair in
+            guard let from = absolute(pair.trashed), let to = absolute(pair.original) else { return false }
+            return ScanPath.key(from.deletingLastPathComponent().path) == ScanPath.key(folder.path)
+                && FileReviewSelection.canSelect(to)
+        }
+    }
+
     func addRecord(appName: String, bundleFolderPath: String, filePairs: [(String, String)]) {
-        let record = UndoHistoryRecord(
-            timestamp: Date(),
-            appName: appName,
-            bundleFolderPath: bundleFolderPath,
-            filePairs: filePairs,
-            fileCount: filePairs.count
-        )
-
-        // Insert at beginning (most recent first)
-        history.insert(record, at: 0)
-
-        // Keep only last 10
-        if history.count > maxHistoryCount {
-            history = Array(history.prefix(maxHistoryCount))
-        }
-
+        let record = UndoHistoryRecord(timestamp: Date(), appName: appName, bundleFolderPath: bundleFolderPath,
+                                       filePairs: filePairs, fileCount: filePairs.count)
+        guard validPaths(record) else { return }
+        sessionIDs.insert(record.id)
+        records.insert(record, at: 0)
         saveHistory()
     }
 
-    /// Restore selected records from history
-    func restoreRecords(_ records: [UndoHistoryRecord]) async throws {
-        for record in records {
-            // Validate bundle folder still exists
-            guard FileManager.default.fileExists(atPath: record.bundleFolderPath) else {
-                printOS("⚠️ Skipping restore for \(record.appName) - bundle folder no longer exists")
-                continue
-            }
-
-            // Build file pairs from stored paths
-            let filePairs: [(trashURL: URL, originalURL: URL)] = record.filePairs.map {
-                (trashURL: URL(fileURLWithPath: $0.trashed), originalURL: URL(fileURLWithPath: $0.original))
-            }
-
-            // Restore using FileManagerUndo (runs synchronously via semaphore)
-            let success = FileManagerUndo.shared.restoreFiles(filePairs: filePairs)
-
-            if !success {
-                printOS("⚠️ Failed to restore files for \(record.appName)")
-                throw NSError(domain: "UndoHistoryManager", code: -1, userInfo: [NSLocalizedDescriptionKey: "Failed to restore \(record.appName)"])
-            }
-
-            // Remove from history after successful restore
-            if let index = history.firstIndex(where: { $0.id == record.id }) {
-                history.remove(at: index)
-            }
-        }
-
-        saveHistory()
+    /// Never prune a record on an access error. File checks run once at
+    /// startup and when opening the sheet, not on each SwiftUI redraw.
+    private static func missing(_ record: UndoHistoryRecord) -> Bool {
+        var info = stat()
+        if lstat(record.bundleFolderPath, &info) == 0 { return info.st_mode & S_IFMT != S_IFDIR }
+        return errno == ENOENT || errno == ENOTDIR
     }
 
-    /// Remove a specific record by bundle folder path (called when user does Cmd+Z undo)
-    func removeRecord(bundleFolderPath: String) {
-        if let index = history.firstIndex(where: { $0.bundleFolderPath == bundleFolderPath }) {
-            history.remove(at: index)
-            saveHistory()
-        }
-    }
-
-    /// Remove stale entries where bundle folder no longer exists in trash
     func cleanupStaleEntries() {
-        let initialCount = history.count
-
-        history.removeAll { record in
-            !FileManager.default.fileExists(atPath: record.bundleFolderPath)
-        }
-
-        if history.count < initialCount {
-            saveHistory()
-        }
+        let oldCount = records.count
+        records.removeAll(where: Self.missing)
+        if records.count != oldCount { saveHistory() }
     }
 
-    /// Check if a record's files still exist in trash
-    func isRecordValid(_ record: UndoHistoryRecord) -> Bool {
-        return FileManager.default.fileExists(atPath: record.bundleFolderPath)
+    func refreshAvailability() {
+        unavailable = Set(history.filter(Self.missing).map(\.id))
     }
 
-    // MARK: - Persistence
+    func isRecordValid(_ record: UndoHistoryRecord) -> Bool { !unavailable.contains(record.id) }
+
+    func dismissIssue() { restoreIssue = nil }
+
+    /// The caller supplies the same authorization service used for removal.
+    /// Tests supply an isolated executor using only newly created fixtures.
+    func restoreRecords(_ ids: Set<UUID>, execute: @Sendable (String) async -> String) async -> Int {
+        guard !isRestoring, !ids.isEmpty else { return 0 }
+        let selected = records.filter { ids.contains($0.id) }
+        guard selected.count == ids.count else { return 0 }
+        isRestoring = true
+        restoreIssue = nil
+        defer { isRestoring = false }
+        var restoredCount = 0
+        for record in selected {
+            let pairs = record.filePairs.map {
+                (trashURL: URL(fileURLWithPath: $0.trashed, isDirectory: false),
+                 originalURL: URL(fileURLWithPath: $0.original, isDirectory: false))
+            }
+            guard !Task.isCancelled, validPaths(record), let plan = ReviewedTrashBatch.Restore(pairs) else {
+                restoreIssue = RestoreIssue(recordID: record.id, appName: record.appName, problem: .failed, paths: [])
+                break
+            }
+            let output = await execute(plan.command)
+            let report = plan.report(in: output)
+            if !report.restored.isEmpty, let index = records.firstIndex(where: { $0.id == record.id }) {
+                restoredCount += report.restored.count
+                let remaining = record.filePairs.indices.compactMap {
+                    report.restored.contains($0) ? nil : record.filePairs[$0]
+                }
+                if remaining.isEmpty {
+                    sessionIDs.remove(record.id)
+                    records.remove(at: index)
+                } else {
+                    records[index] = UndoHistoryRecord(id: record.id, timestamp: record.timestamp,
+                        appName: record.appName, bundleFolderPath: record.bundleFolderPath,
+                        filePairs: remaining, fileCount: remaining.count)
+                }
+                saveHistory()
+            }
+            if let problem = report.problem {
+                restoreIssue = RestoreIssue(recordID: record.id, appName: record.appName, problem: problem,
+                                            paths: report.paths)
+                refreshAvailability()
+                break
+            }
+        }
+        return restoredCount
+    }
 
     private func saveHistory() {
         do {
             let encoder = JSONEncoder()
             encoder.dateEncodingStrategy = .iso8601
             encoder.outputFormatting = .prettyPrinted
-
-            let data = try encoder.encode(history)
-            try data.write(to: historyFileURL, options: .atomic)
+            try encoder.encode(history).write(to: historyFileURL, options: .atomic)
         } catch {
-            printOS("❌ Failed to save undo history: \(error.localizedDescription)")
-        }
-    }
-
-    private func loadHistory() {
-        guard FileManager.default.fileExists(atPath: historyFileURL.path) else {
-            return
-        }
-
-        do {
-            let data = try Data(contentsOf: historyFileURL)
-            let decoder = JSONDecoder()
-            decoder.dateDecodingStrategy = .iso8601
-
-            history = try decoder.decode([UndoHistoryRecord].self, from: data)
-
-            // Cleanup stale entries on load
-            cleanupStaleEntries()
-        } catch {
-            printOS("❌ Failed to load undo history: \(error.localizedDescription)")
+            NSLog("Could not save removal history: %@", error.localizedDescription)
         }
     }
 }

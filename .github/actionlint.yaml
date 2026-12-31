@@ -1,0 +1,6 @@
+# actionlint 1.7.12 does not yet list this GitHub-hosted runner.
+# https://github.com/actions/runner-images/issues/15397
+# This is the linter's label allowlist only. The workflow runs on GitHub.
+self-hosted-runner:
+  labels:
+    - xcode-27

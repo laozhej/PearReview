@@ -1,3 +1,4 @@
+// Modified for the personal Pear Review build on 2026-11-17.
 //
 //  main.swift
 //  PearcleanerSentinel
@@ -29,11 +30,11 @@ func stopGlobalFileWatcher() {
 
 func setupNotificationListener() {
     let notificationCenter = DistributedNotificationCenter.default()
-    notificationCenter.addObserver(forName: Notification.Name("Pearcleaner.StartFileWatcher"), object: nil, queue: nil) { notification in
+    notificationCenter.addObserver(forName: Notification.Name("PearReview.StartFileWatcher"), object: nil, queue: nil) { notification in
         print("Received start notification")
         startGlobalFileWatcher()
     }
-    notificationCenter.addObserver(forName: Notification.Name("Pearcleaner.StopFileWatcher"), object: nil, queue: nil) { notification in
+    notificationCenter.addObserver(forName: Notification.Name("PearReview.StopFileWatcher"), object: nil, queue: nil) { notification in
         print("Received stop notification")
         stopGlobalFileWatcher()
     }
@@ -51,11 +52,11 @@ func checkApp(file: String) {
     let appExt = app.pathExtension
     if appExt == "app" {
         if let appBundle = Bundle(url: app) {
-            if appBundle.bundleIdentifier == "com.alienator88.Pearcleaner" {
+            if appBundle.bundleIdentifier == "local.tools.PearReview" {
                 return
             } else {
-                if FileManager.default.isInTrash(app) {
-                    NSWorkspace.shared.open(URL(string: "pear://openApp?path=\(file)")!)
+                if FileManager.default.isInTrash(app), let link = ReviewLink.make(app) {
+                    NSWorkspace.shared.open(link)
                 }
             }
         } else {

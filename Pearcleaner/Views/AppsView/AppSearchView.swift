@@ -1,3 +1,4 @@
+// Modified for the personal Pear Review build on 2026-12-30.
 //
 //  Searchbar.swift
 //  Pearcleaner
@@ -9,192 +10,239 @@ import AlinFoundation
 import SwiftUI
 
 struct AppSearchView: View {
-    @EnvironmentObject var appState: AppState
-    @EnvironmentObject var locations: Locations
-    @EnvironmentObject var fsm: FolderSettingsManager
-    @EnvironmentObject var updater: Updater
-    @EnvironmentObject var permissionManager: PermissionManager
-    @Environment(\.colorScheme) var colorScheme
-    @State private var search: String = ""
-    @AppStorage("settings.general.selectedSortAppsList") var selectedSortOption: SortOption =
-        .alphabetical
-    @AppStorage("settings.interface.animationEnabled") private var animationEnabled: Bool = true
-    @AppStorage("settings.interface.multiSelect") private var multiSelect: Bool = false
-    @AppStorage("settings.general.sidebarWidth") private var sidebarWidth: Double = 265
-    @State private var dimensionStart: Double?
+    @EnvironmentObject private var appState: AppState
+    @EnvironmentObject private var fsm: FolderSettingsManager
+    @Binding var search: String
+    @Binding var architecture: Arch?
+    let inspect: (AppInfo) -> Void
+    @AppStorage("settings.general.selectedSortAppsList") private var sort = SortOption.alphabetical
+    @AppStorage("settings.interface.appListLayout") private var layout = AppListLayout.automatic
+    @State private var grid = false
+    @State private var results = SidebarResults()
+    @State private var submitRequest = 0
+    @State private var discoveryDeadline: ContinuousClock.Instant?
+
+    private var showSidebarMenu: Bool {
+        if #available(macOS 27, *) { return appState.currentView == .files }
+        return true
+    }
 
     var body: some View {
-
-        VStack(alignment: .center, spacing: 0) {
-            if appState.sortedApps.isEmpty {
-                VStack {
+        VStack(spacing: 0) {
+            SearchBarSidebar(search: $search, architecture: $architecture, menu: showSidebarMenu, onSubmit: {
+                guard !search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                      !appState.isMovingToTrash else { return }
+                // Return can arrive before the query change or the discovery batch.
+                refresh(appState.sortedApps)
+                if results.first != nil { submitRequest &+= 1 }
+            })
+            if let active = architecture {
+                HStack {
+                    Button { architecture = nil } label: {
+                        HStack(spacing: 5) {
+                            Text(verbatim: active.filterTitle)
+                            Image(systemName: "xmark.circle.fill")
+                        }
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Clear architecture filter")
+                    .accessibilityHint("Clear architecture filter")
                     Spacer()
-                    Text("No apps found")
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                        .font(.callout)
-                    Spacer()
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-
-                SearchBarSidebar(search: $search)
-                    .padding()
-                    .padding(.top, 20)
-
-                if !filteredApps.isEmpty {
-                    AppsListView(
-                        search: $search, filteredApps: filteredApps, isGridMode: appState.isGridMode
-                    )
-                    .padding([.bottom, .horizontal], 5)
-                } else {
-                    VStack {
-                        Spacer()
-                        Text("No results")
-                            .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                            .font(.title2)
-                        Spacer()
+                    if checking && results.first != nil {
+                        ProgressView().controlSize(.small).accessibilityLabel("Checking architecture…")
                     }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-
-
+                .padding(.horizontal, 14)
+                .padding(.vertical, 7)
             }
-        }
-        .onAppear {
-            // Initialize grid mode based on current sidebar width
-            appState.isGridMode = sidebarWidth > 316
-        }
-        .onChange(of: sidebarWidth) { newWidth in
-            // Update grid mode when sidebar width changes programmatically
-            let newGridMode = newWidth > 316
-            if newGridMode != appState.isGridMode {
-                withAnimation(.easeInOut(duration: animationEnabled ? 0.3 : 0)) {
-                    appState.isGridMode = newGridMode
-                }
+            if !appState.appListIssues.isEmpty {
+                FileScanWarning(problems: appState.appListIssues, message: "App list incomplete")
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
             }
-        }
-
-        .overlay(alignment: .trailing) {
-            // Invisible resize handle on the trailing edge
-            Rectangle()
-                .fill(Color.clear)
-                .frame(width: 10)
-                .contentShape(Rectangle())
-                .offset(x: 5)  // Center on the edge
-                .onHover { inside in
-                    if inside {
-                        NSCursor.resizeLeftRight.push()
-                    } else {
-                        NSCursor.pop()
+            // Keep the system list mounted across an empty query or a refresh.
+            // Replacing its outline view mid-selection can reenter AppKit.
+            AppsListView(results: results, grid: grid, search: search, architecture: architecture,
+                         submitRequest: submitRequest, inspect: inspect)
+                .overlay {
+                    if results.first == nil {
+                        emptyState.multilineTextAlignment(.center).padding(.horizontal, 12)
                     }
                 }
-                .contextMenu {
-                    Button("Reset Size") {
-                        sidebarWidth = 265
-                        appState.isGridMode = false
-                    }
-                }
-                .gesture(sidebarDragGesture)
-                .help("Right click to reset size")
         }
-
+        .onGeometryChange(for: Bool.self) { size in
+            layout.usesGrid(width: size.size.width)
+        } action: { useGrid in grid = useGrid }
+        .task(id: appState.appListRevision) {
+            // AppKit can reenter its outline delegate when an initial handful of
+            // rows is immediately reordered by a large insertion. Merge that burst
+            // up to a fixed deadline. A completed list and direct searches never wait.
+            if appState.isLoadingApps && !appState.sortedApps.isEmpty {
+                let deadline = discoveryDeadline ?? .now.advanced(by: .milliseconds(120))
+                discoveryDeadline = deadline
+                do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
+            }
+            guard !Task.isCancelled else { return }
+            discoveryDeadline = nil
+            refresh(appState.sortedApps)
+        }
+        .onChange(of: search) { _ in refresh(appState.sortedApps) }
+        .onChange(of: architecture) { _ in refresh(appState.sortedApps) }
+        .onChange(of: sort) { _ in refresh(appState.sortedApps) }
     }
 
-    private var sidebarDragGesture: some Gesture {
-        DragGesture(minimumDistance: 5, coordinateSpace: .global)
-            .onChanged { val in
-                if dimensionStart == nil {
-                    dimensionStart = sidebarWidth
-                }
-                let delta = val.location.x - val.startLocation.x
-                let newDimension = dimensionStart! + Double(delta)
-
-                // Calculate dynamic max width based on available items
-                let filteredUserApps = filteredApps.filter { !$0.system }
-                let filteredSystemApps = filteredApps.filter { $0.system }
-                let maxItemsInSection = max(filteredUserApps.count, filteredSystemApps.count)
-                let optimalColumns = min(5, max(1, maxItemsInSection))
-
-                // Calculate ideal width for optimal columns (item width + spacing + padding)
-                let idealMaxWidth = Double(optimalColumns * 120 + (optimalColumns - 1) * 5 + 50)
-
-                // Extended range with dynamic max, but always allow grid mode at 316+
-                let minWidth: Double = 240
-                let maxWidth: Double = max(400, min(640, idealMaxWidth)) // Always allow at least 400px for grid mode
-                let newWidth = max(minWidth, min(maxWidth, newDimension))
-
-                sidebarWidth = newWidth
-
-                // Toggle grid mode at 316px threshold (around 3 columns)
-                let newGridMode = newWidth > 316
-                if newGridMode != appState.isGridMode {
-                    withAnimation(.easeInOut(duration: animationEnabled ? 0.3 : 0)) {
-                        appState.isGridMode = newGridMode
-                    }
-                }
-
-                NSCursor.closedHand.set()
-            }
-            .onEnded { val in
-                dimensionStart = nil
-                NSCursor.arrow.set()
-            }
+    private var checking: Bool {
+        architecture != nil && (appState.isLoadingApps || results.metadataPending)
     }
 
-    private var filteredApps: [AppInfo] {
-        let apps: [AppInfo]
-        if search.isEmpty {
-            apps = appState.sortedApps
+    @ViewBuilder
+    private var emptyState: some View {
+        if appState.isLoadingApps {
+            ProgressView("Loading apps…").controlSize(.small)
+        } else if !appState.appListIssues.isEmpty && appState.sortedApps.isEmpty {
+            Button("Retry") { loadApps(folderPaths: fsm.folderPaths, useStreaming: true) }
+        } else if fsm.folderPaths.isEmpty {
+            Text("No app folders selected.").foregroundStyle(.secondary)
+        } else if appState.sortedApps.isEmpty {
+            Text("No apps found").foregroundStyle(.secondary)
+        } else if checking {
+            ProgressView("Checking architecture…").controlSize(.small)
         } else {
-            // Use custom fuzzy search algorithm
-            let searchResults = appState.sortedApps.fuzzySearch(query: search)
-            apps = searchResults.map { $0.item }
-        }
-
-        // Sort based on the selected option
-        switch selectedSortOption {
-        case .alphabetical:
-            return apps.sorted {
-                $0.appName.replacingOccurrences(of: ".", with: "").sortKey
-                    < $1.appName.replacingOccurrences(of: ".", with: "").sortKey
-            }
-        case .size:
-            return apps.sorted { $0.bundleSize > $1.bundleSize }
-        case .creationDate:
-            return apps.sorted {
-                ($0.creationDate ?? Date.distantPast) > ($1.creationDate ?? Date.distantPast)
-            }
-        case .dateAdded:
-            return apps.sorted {
-                ($0.dateAdded ?? Date.distantPast) > ($1.dateAdded ?? Date.distantPast)
-            }
-        case .contentChangeDate:
-            return apps.sorted {
-                ($0.contentChangeDate ?? Date.distantPast)
-                    > ($1.contentChangeDate ?? Date.distantPast)
-            }
-        case .lastUsedDate:
-            return apps.sorted {
-                ($0.lastUsedDate ?? Date.distantPast) > ($1.lastUsedDate ?? Date.distantPast)
+            VStack(spacing: 10) {
+                Text("No results").foregroundStyle(.secondary)
+                Button(architecture == nil ? "Clear Search" : "Clear Filters") {
+                    search = ""
+                    architecture = nil
+                }
             }
         }
-
     }
 
+    private func refresh(_ apps: [AppInfo]) {
+        results.update(apps, query: search, architecture: architecture, sort: sort)
+    }
 }
 
+/// Only re-filter when app data or the query changes. File-scan progress,
+/// hover and window resizing shouldn't run fuzzy search or transliteration.
+struct SidebarResults {
+    private(set) var user: [AppInfo] = []
+    private(set) var system: [AppInfo] = []
+    private(set) var metadataPending = false
+    private var nameKeys: [String: String] = [:]
+
+    var first: AppInfo? { user.first ?? system.first }
+
+    mutating func update(_ apps: [AppInfo], query: String, architecture: Arch?, sort: SortOption) {
+        if apps.isEmpty { nameKeys.removeAll(keepingCapacity: true) }
+        metadataPending = apps.contains(where: \.metadataPending)
+        var matches = apps.filter { $0.arch.matches(architecture, pending: $0.metadataPending) }
+        let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !query.isEmpty, sort != .alphabetical {
+            let pattern = FuzzyQuery(query)
+            matches = matches.filter { pattern.score(in: $0.searchableString) > 0 }
+        }
+
+        switch sort {
+        case .alphabetical:
+            for app in matches where nameKeys[app.appName] == nil {
+                nameKeys[app.appName] = app.appName.replacingOccurrences(of: ".", with: "").sortKey
+            }
+            matches.sort {
+                AppNameOrder.ascending(nameKeys[$0.appName, default: ""], nameKeys[$1.appName, default: ""])
+            }
+            if !query.isEmpty { matches = matches.fuzzySearch(query: query) }
+        case .size:
+            matches.sort { $0.bundleSize > $1.bundleSize }
+        case .creationDate:
+            matches.sort { ($0.creationDate ?? .distantPast) > ($1.creationDate ?? .distantPast) }
+        case .dateAdded:
+            matches.sort { ($0.dateAdded ?? .distantPast) > ($1.dateAdded ?? .distantPast) }
+        case .contentChangeDate:
+            matches.sort { ($0.contentChangeDate ?? .distantPast) > ($1.contentChangeDate ?? .distantPast) }
+        case .lastUsedDate:
+            matches.sort { ($0.lastUsedDate ?? .distantPast) > ($1.lastUsedDate ?? .distantPast) }
+        }
+        user = matches.filter { !$0.system }
+        system = matches.filter(\.system)
+    }
+}
 
 struct SearchBarSidebar: View {
     @Binding var search: String
-    @State var menu: Bool = true
-    @State var padding: CGFloat = 5
-    @State var sidebar: Bool = true
-    @EnvironmentObject var appState: AppState
+    var architecture: Binding<Arch?> = .constant(nil)
+    var menu = true
+    var onSubmit: (() -> Void)? = nil
+    @Environment(\.sidebarSearchRequest) private var request
 
     var body: some View {
-        HStack {
-            TextField("Search...", text: $search)
-                .textFieldStyle(SimpleSearchStyleSidebar(menu: menu, trash: true, text: $search))
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                NativeSearchField(text: $search, placeholder: String(localized: "Search"),
+                                  identifier: "sidebar-search", request: request, submit: onSubmit)
+                    .frame(maxWidth: .infinity)
+                if menu {
+                    SidebarFilterMenu(architecture: architecture)
+                        .menuStyle(.borderlessButton)
+                        .menuIndicator(.hidden)
+                        .fixedSize()
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 9)
+            if #available(macOS 27, *) { Divider() }
         }
+    }
+}
+
+struct AppLayoutChoices: View {
+    var body: some View {
+        Label("Automatic", systemImage: "arrow.left.and.right").tag(AppListLayout.automatic).help("Automatic")
+        Label("List View", systemImage: "list.bullet").tag(AppListLayout.list).help("List View")
+        Label("Grid View", systemImage: "square.grid.2x2").tag(AppListLayout.grid).help("Grid View")
+    }
+}
+
+struct SidebarFilterMenu: View {
+    @Binding var architecture: Arch?
+    var inToolbar = false
+    @EnvironmentObject private var appState: AppState
+    @EnvironmentObject private var fsm: FolderSettingsManager
+    @AppStorage("settings.general.selectedSortAppsList") private var sort = SortOption.alphabetical
+    @AppStorage("settings.interface.appListLayout") private var layout = AppListLayout.automatic
+    @AppStorage("settings.interface.multiSelect") private var multiSelect = false
+
+    var body: some View {
+        Menu {
+            Picker("Architecture", selection: $architecture) {
+                Text("All Apps").tag(Arch?.none)
+                ForEach(Arch.allCases, id: \.self) { arch in
+                    Text(verbatim: arch.filterTitle).tag(Optional(arch))
+                }
+            }
+            .pickerStyle(.menu)
+            Picker("Sort By", selection: $sort) {
+                ForEach(SortOption.allCases) { option in Text(option.title).tag(option) }
+            }
+            .pickerStyle(.inline)
+            if !inToolbar {
+                Picker("App Layout", selection: $layout) { AppLayoutChoices() }
+                    .pickerStyle(.inline)
+            }
+            Divider()
+            Button(multiSelect ? "Hide multi-select" : "Show multi-select") { multiSelect.toggle() }
+            if !inToolbar {
+                Button("Refresh List") {
+                    loadApps(folderPaths: fsm.folderPaths, useStreaming: true)
+                }
+                .disabled(appState.isLoadingApps)
+            }
+        } label: {
+            Label(inToolbar ? "Filter and Sort" : "Filter, sort and layout",
+                  systemImage: architecture == nil ? "line.3.horizontal.decrease.circle" : "line.3.horizontal.decrease.circle.fill")
+                .labelStyle(.iconOnly)
+        }
+        .help(inToolbar ? "Filter and Sort" : "Filter, sort and layout")
+        .disabled(appState.isMovingToTrash)
     }
 }

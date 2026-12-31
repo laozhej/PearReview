@@ -1,3 +1,4 @@
+// Modified for the personal Pear Review build on 2026-12-29.
 import SwiftUI
 import AlinFoundation
 
@@ -9,11 +10,6 @@ class ThemeManager: ObservableObject {
     @AppStorage("settings.interface.customLightColors") var customLightColorsString: String = ""
     
     private init() {}
-    
-    func saveCustomColors(dark: String, light: String) {
-        customDarkColorsString = dark
-        customLightColorsString = light
-    }
     
     func resetToDefaults() {
         customDarkColorsString = ""
@@ -60,79 +56,83 @@ struct ThemeColors {
         "#0068da"  // accentPrimary
     ]
     
-    // MARK: - Custom Color Loading (now uses ThemeManager)
-    private var currentColors: [String] {
-        let themeManager = ThemeManager.shared
-        let customString = isDark ? themeManager.customDarkColorsString : themeManager.customLightColorsString
-        let defaultColors = isDark ? Self.defaultDarkColors : Self.defaultLightColors
-        
-        if customString.isEmpty {
-            return defaultColors
-        }
-        
-        let customColors = customString.components(separatedBy: ",").map { $0.trimmingCharacters(in: .whitespaces) }
-        
-        // Ensure we have exactly 5 colors, fall back to defaults for missing ones
-        var colors: [String] = []
-        for i in 0..<5 {
-            if i < customColors.count && !customColors[i].isEmpty {
-                colors.append(customColors[i])
-            } else {
-                colors.append(defaultColors[i])
+    // Use the live system palette for unmodified appearances. Keep a user's
+    // custom light and dark palettes independent.
+    private var custom: String {
+        let manager = ThemeManager.shared
+        return isDark ? manager.customDarkColorsString : manager.customLightColorsString
+    }
+
+    private func color(_ index: Int, system: NSColor) -> Color {
+        let text = custom
+        if #available(macOS 27, *), text.isEmpty { return Color(nsColor: system) }
+        if !text.isEmpty {
+            let fields = text.components(separatedBy: ",")
+            if fields.indices.contains(index) {
+                let value = fields[index].trimmingCharacters(in: .whitespaces)
+                if !value.isEmpty { return Color(hex: value) }
             }
         }
-        return colors
+        return Color(hex: (isDark ? Self.defaultDarkColors : Self.defaultLightColors)[index])
     }
 
-    // Main window background (overall background of the app)
-    var primaryBG: Color {
-        Color(hex: currentColors[0])
+    // Small path, size and version labels often sit on tinted or alternating
+    // backgrounds. Preserve system hue and any stronger accessibility color.
+    private static let detailLabel: NSColor = {
+        guard #available(macOS 27, *) else { return .secondaryLabelColor }
+        return NSColor(name: nil) { appearance in
+            var label = NSColor.secondaryLabelColor
+            appearance.performAsCurrentDrawingAppearance {
+                if let color = label.usingColorSpace(.sRGB) {
+                    label = color.withAlphaComponent(max(0.62, color.alphaComponent))
+                }
+            }
+            return label
+        }
+    }()
+
+    static var metadataLabel: Color { Color(nsColor: detailLabel) }
+
+    var primaryBG: Color { color(0, system: .textBackgroundColor) }
+    var secondaryBG: Color { color(1, system: .windowBackgroundColor) }
+    var primaryText: Color { color(2, system: .labelColor) }
+    var secondaryText: Color { color(3, system: Self.detailLabel) }
+    var accent: Color { color(4, system: .controlAccentColor) }
+
+    static func save(_ values: String, for appearance: ColorScheme) {
+        let manager = ThemeManager.shared
+        if appearance == .dark {
+            manager.customDarkColorsString = values
+        } else {
+            manager.customLightColorsString = values
+        }
     }
 
-    // Sidebar or secondary panel background
-    var secondaryBG: Color {
-        Color(hex: currentColors[1])
-    }
-
-    // Main text color (titles, app names)
-    var primaryText: Color {
-        Color(hex: currentColors[2])
-    }
-
-    // Secondary text (dates, file sizes, subtle info)
-    var secondaryText: Color {
-        Color(hex: currentColors[3])
-    }
-
-    // Primary accent (e.g. branding highlight, app icon pink)
-    var accent: Color {
-        Color(hex: currentColors[4])
-    }
-    
-    // MARK: - Static Methods for Theme Management (now use ThemeManager)
-    static func saveCustomColors(dark: String, light: String) {
-        ThemeManager.shared.saveCustomColors(dark: dark, light: light)
-    }
-    
     static func resetToDefaults() {
         ThemeManager.shared.resetToDefaults()
     }
     
     static func getCurrentColorsString(for colorScheme: ColorScheme) -> String {
-        let themeManager = ThemeManager.shared
-        let isDark = colorScheme == .dark
-        let customString = isDark ? themeManager.customDarkColorsString : themeManager.customLightColorsString
-        let defaultColors = isDark ? defaultDarkColors : defaultLightColors
-        
-        if customString.isEmpty {
-            return defaultColors.joined(separator: ", ")
-        }
-        return customString
+        let values = shared(for: colorScheme).custom
+        return values.isEmpty ? getDefaultColorsString(for: colorScheme) : values
     }
-    
+
     static func getDefaultColorsString(for colorScheme: ColorScheme) -> String {
-        let defaultColors = colorScheme == .dark ? defaultDarkColors : defaultLightColors
-        return defaultColors.joined(separator: ", ")
+        let fallback = colorScheme == .dark ? defaultDarkColors : defaultLightColors
+        guard #available(macOS 27, *),
+              let appearance = NSAppearance(named: colorScheme == .dark ? .darkAqua : .aqua)
+        else { return fallback.joined(separator: ", ") }
+        // Resolve only for the hex editor. Secondary label colors may be
+        // translucent, so flatten them over the same content background.
+        var values = fallback
+        appearance.performAsCurrentDrawingAppearance {
+            let colors: [NSColor] = [.textBackgroundColor, .windowBackgroundColor, .labelColor,
+                                     Self.detailLabel, .controlAccentColor]
+            for (index, color) in colors.enumerated() {
+                if let hex = color.themeHex { values[index] = hex }
+            }
+        }
+        return values.joined(separator: ", ")
     }
 }
 
@@ -159,28 +159,28 @@ extension Color {
         self.init(red: r, green: g, blue: b)
     }
     
-    var hexString: String {
-        let components = NSColor(self).cgColor.components ?? [0, 0, 0, 1]
-        let r = Int(components[0] * 255)
-        let g = Int(components[1] * 255)
-        let b = Int(components[2] * 255)
-        return String(format: "#%02x%02x%02x", r, g, b)
-    }
+    var hexString: String { NSColor(self).themeHex ?? "#000000" }
+}
 
-    func adjust(brightness: Double) -> Color {
-        let components = NSColor(self).cgColor.components ?? [0, 0, 0, 1]
-        let r = min(max(components[0] + brightness, 0), 1)
-        let g = min(max(components[1] + brightness, 0), 1)
-        let b = min(max(components[2] + brightness, 0), 1)
-        let a = components[3]
-        return Color(red: r, green: g, blue: b, opacity: a)
+private extension NSColor {
+    var themeHex: String? {
+        guard let color = usingColorSpace(.sRGB),
+              let background = NSColor.textBackgroundColor.usingColorSpace(.sRGB) else { return nil }
+        func byte(_ value: CGFloat, over base: CGFloat) -> Int {
+            let mixed = value * color.alphaComponent + base * (1 - color.alphaComponent)
+            return Int((min(max(0, mixed), 1) * 255).rounded())
+        }
+        return String(format: "#%02x%02x%02x",
+                      byte(color.redComponent, over: background.redComponent),
+                      byte(color.greenComponent, over: background.greenComponent),
+                      byte(color.blueComponent, over: background.blueComponent))
     }
 }
 
 
 struct ColorSquare: View {
     let color: Color
-    let name: String
+    let name: LocalizedStringKey
     @Environment(\.colorScheme) var colorScheme
     
     var body: some View {
@@ -194,10 +194,11 @@ struct ColorSquare: View {
                         .stroke(ThemeColors.shared(for: colorScheme).secondaryText, lineWidth: 1)
                 )
             Text(name)
-                .font(.caption2)
+                .multilineTextAlignment(.center)
+                .font(.callout)
                 .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
         }
-        .frame(width: 80)
+        .frame(maxWidth: 118, alignment: .top)
     }
 }
 
@@ -210,11 +211,11 @@ struct ThemeColorDemo: View {
     }
     
     var body: some View {
-        HStack(spacing: 8) {
-            ColorSquare(color: theme.primaryBG, name: "Primary BG")
-            ColorSquare(color: theme.secondaryBG, name: "Secondary BG")
-            ColorSquare(color: theme.primaryText, name: "Primary Text")
-            ColorSquare(color: theme.secondaryText, name: "Secondary Text")
+        HStack(alignment: .top, spacing: 8) {
+            ColorSquare(color: theme.primaryBG, name: "Primary background")
+            ColorSquare(color: theme.secondaryBG, name: "Secondary background")
+            ColorSquare(color: theme.primaryText, name: "Primary text")
+            ColorSquare(color: theme.secondaryText, name: "Secondary text")
             ColorSquare(color: theme.accent, name: "Accent")
         }
         .frame(maxWidth: .infinity, alignment: .center)
@@ -222,238 +223,59 @@ struct ThemeColorDemo: View {
 }
 
 
-struct CustomColorPicker: View {
-    @Binding var selectedColor: Color
-    @State private var hue: Double = 0.0
-    @State private var saturation: Double = 1.0
-    @State private var brightness: Double = 1.0
-    
-    let pickerSize: CGSize = CGSize(width: 280, height: 200)
-    let sliderHeight: CGFloat = 20
-    
-    // Pre-compute the hue gradient colors to avoid recalculation
-    private let hueGradientColors = [
-        Color(hue: 0, saturation: 1, brightness: 1),
-        Color(hue: 0.16, saturation: 1, brightness: 1),
-        Color(hue: 0.33, saturation: 1, brightness: 1),
-        Color(hue: 0.5, saturation: 1, brightness: 1),
-        Color(hue: 0.66, saturation: 1, brightness: 1),
-        Color(hue: 0.83, saturation: 1, brightness: 1),
-        Color(hue: 1, saturation: 1, brightness: 1)
-    ]
-    
-    var body: some View {
-        VStack(spacing: 16) {
-            // Color Gradient with better corner handling
-            ZStack {
-                LinearGradient(
-                    gradient: Gradient(colors: [
-                        Color(hue: hue, saturation: 0, brightness: 1),
-                        Color(hue: hue, saturation: 1, brightness: 1)
-                    ]),
-                    startPoint: .leading,
-                    endPoint: .trailing
-                )
-                
-                LinearGradient(
-                    gradient: Gradient(colors: [
-                        Color.clear,
-                        Color.black
-                    ]),
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-                .blendMode(.multiply) // This should help with corner blending
-                
-                // Scope image
-                Image(systemName: "scope")
-                    .resizable()
-                    .scaledToFit()
-                    .frame(width: 16, height: 16)
-                    .shadow(color: Color.black, radius: 2)
-                    .position(
-                        x: CGFloat(saturation) * pickerSize.width - 1,
-                        y: CGFloat(1 - brightness) * pickerSize.height - 1
-                    )
-                    .allowsHitTesting(false)
-            }
-            .frame(width: pickerSize.width, height: pickerSize.height)
-            .drawingGroup() // This can help with rendering artifacts
-            .clipShape(RoundedRectangle(cornerRadius: 8))
-//            .overlay(
-//                RoundedRectangle(cornerRadius: 8)
-//                    .stroke(Color.white, lineWidth: 0.8)
-//            )
-            .contentShape(RoundedRectangle(cornerRadius: 8))
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { value in
-                        updateSaturationBrightness(from: value.location)
-                    }
-            )
+/// A draft is never persisted until the full five-color palette is valid.
+private struct ThemePalette: Equatable {
+    private let values: [String]
+    var text: String { values.joined(separator: ", ") }
 
-            // Hue gradient
-            ZStack(alignment: .leading) {
-                LinearGradient(
-                    gradient: Gradient(colors: hueGradientColors),
-                    startPoint: .leading,
-                    endPoint: .trailing
-                )
-                .frame(width: pickerSize.width, height: sliderHeight)
-                
-                // Vertical rounded rectangle thumb
-                RoundedRectangle(cornerRadius: 3)
-                    .fill(Color.white)
-                    .frame(width: 2, height: sliderHeight - 2)
-                    .shadow(color: Color.black, radius: 2)
-                    .offset(x: CGFloat(hue) * pickerSize.width - 3)
-            }
-            .clipShape(RoundedRectangle(cornerRadius: 6))
-//            .overlay(
-//                RoundedRectangle(cornerRadius: 8)
-//                    .stroke(Color.white, lineWidth: 0.8)
-//            )
-            .contentShape(RoundedRectangle(cornerRadius: 6))
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { value in
-                        updateHue(from: value.location)
-                    }
-            )
-        }
-        .onAppear {
-            initializeFromColor()
-        }
+    init?(_ input: String) {
+        guard input.utf8.count <= 128 else { return nil }
+        let colors = input.replacingOccurrences(of: "，", with: ",")
+            .components(separatedBy: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        guard colors.count == 5, colors.allSatisfy(Self.isHexColor) else { return nil }
+        values = colors.map { $0.lowercased() }
     }
-    
-    private func updateSaturationBrightness(from location: CGPoint) {
-        // Ensure the values are properly bounded and mapped
-        saturation = Double(min(max(location.x / pickerSize.width, 0), 1))
-        brightness = Double(min(max(1 - (location.y / pickerSize.height), 0), 1))
-        updateSelectedColor()
+
+    subscript(_ index: Int) -> String? { values.indices.contains(index) ? values[index] : nil }
+
+    func replacing(_ index: Int, with hex: String) -> String? {
+        guard values.indices.contains(index), Self.isHexColor(hex) else { return nil }
+        var result = values
+        result[index] = hex
+        return result.joined(separator: ", ")
     }
-    
-    private func updateHue(from location: CGPoint) {
-        hue = Double(min(max(location.x / pickerSize.width, 0), 1))
-        updateSelectedColor()
-    }
-    
-    private func updateSelectedColor() {
-        selectedColor = Color(hue: hue, saturation: saturation, brightness: brightness)
-    }
-    
-    private func initializeFromColor() {
-        let uiColor = NSColor(selectedColor)
-        var h: CGFloat = 0, s: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
-        uiColor.getHue(&h, saturation: &s, brightness: &b, alpha: &a)
-        
-        hue = Double(h)
-        saturation = Double(s)
-        brightness = Double(b)
+
+    private static func isHexColor(_ value: String) -> Bool {
+        value.utf8.count == 7 && value.first == "#" &&
+            value.dropFirst().allSatisfy { $0.isASCII && $0.isHexDigit }
     }
 }
 
 struct ClickableColorSquare: View {
-    let name: String
+    let name: LocalizedStringKey
     let colorIndex: Int
     @Binding var colorsText: String
-    @Environment(\.colorScheme) var colorScheme
-    @ObservedObject private var themeManager = ThemeManager.shared
-    @State private var showingColorPicker = false
-    @State private var selectedColor: Color = .clear
-    
-    // Computed property to get the current color from theme (no local override)
-    private var currentColor: Color {
-        let theme = ThemeColors.shared(for: colorScheme)
-        switch colorIndex {
-        case 0: return theme.primaryBG
-        case 1: return theme.secondaryBG
-        case 2: return theme.primaryText
-        case 3: return theme.secondaryText
-        case 4: return theme.accent
-        default: return .clear
-        }
-    }
-    
-    var body: some View {
-        VStack(spacing: 4) {
-            Rectangle()
-                .fill(currentColor) // Always uses theme color, no local override
-                .frame(width: 30, height: 30)
-                .cornerRadius(6)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6)
-                        .stroke(ThemeColors.shared(for: colorScheme).secondaryText, lineWidth: 1)
-                )
-                .onTapGesture {
-                    selectedColor = currentColor
-                    showingColorPicker = true
-                }
-                .popover(isPresented: $showingColorPicker, arrowEdge: .top) {
-                    VStack(spacing: 16) {
-                        // Large color preview background - this updates dynamically
-//                        RoundedRectangle(cornerRadius: 12)
-//                            .fill(selectedColor)
-//                            .frame(height: 60)
-//                            .overlay(
-//                                RoundedRectangle(cornerRadius: 12)
-//                                    .stroke(ThemeColors.shared(for: colorScheme).secondaryText.opacity(0.3), lineWidth: 1)
-//                            )
-//                            .padding(.horizontal)
 
-                        CustomColorPicker(selectedColor: $selectedColor)
-                            // No onChange needed since we're not updating anything locally
-                        
-                        Button("Save") {
-                            // Save to theme when closing
-                            updateColorInTheme()
-                            showingColorPicker = false
-                        }
-                        .controlSize(.small)
-                        .buttonStyle(.plain)
-                        .foregroundStyle(theme(for: colorScheme).accent)
-                        .padding(.vertical, 8)
-                        .padding(.horizontal, 14)
-                        .controlGroup(Capsule(style: .continuous), level: .primary)
-                    }
-                    .padding()
-                    .background(selectedColor.padding(-80))
-                    .frame(width: 340)
-                }
-            
+    var body: some View {
+        let hex = ThemePalette(colorsText)?[colorIndex] ?? "#000000"
+        let selection = Binding<Color>(get: { Color(hex: hex) }, set: { color in
+            // Recheck the live draft in case the panel stayed open while the text changed.
+            if let updated = ThemePalette(colorsText)?.replacing(colorIndex, with: color.hexString) {
+                colorsText = updated
+            }
+        })
+        VStack(spacing: 5) {
+            ColorPicker(name, selection: selection, supportsOpacity: false)
+                .labelsHidden()
+                .accessibilityValue(Text(verbatim: hex))
+                .help(Text(verbatim: hex))
             Text(name)
-                .font(.caption2)
-                .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityHidden(true)
         }
-        .frame(width: 80)
-        .onChange(of: colorsText) { _ in
-            selectedColor = currentColor
-        }
-        .onChange(of: colorScheme) { _ in
-            selectedColor = currentColor
-        }
-        .onAppear {
-            selectedColor = currentColor
-        }
-    }
-    
-    private func updateColorInTheme() {
-        var colors = colorsText.components(separatedBy: ",").map { $0.trimmingCharacters(in: .whitespaces) }
-        
-        while colors.count < 5 {
-            let defaults = colorScheme == .dark ? ThemeColors.defaultDarkColors : ThemeColors.defaultLightColors
-            colors.append(defaults[colors.count])
-        }
-        
-        colors[colorIndex] = selectedColor.hexString
-        
-        colorsText = colors.joined(separator: ", ")
-        
-        if colorScheme == .dark {
-            ThemeColors.saveCustomColors(dark: colorsText, light: ThemeColors.getCurrentColorsString(for: .light))
-        } else {
-            ThemeColors.saveCustomColors(dark: ThemeColors.getCurrentColorsString(for: .dark), light: colorsText)
-        }
+        .frame(maxWidth: .infinity, alignment: .top)
     }
 }
 
@@ -463,11 +285,11 @@ struct InteractiveThemeColorDemo: View {
     @Binding var colorsText: String
     
     var body: some View {
-        HStack(spacing: 8) {
-            ClickableColorSquare(name: "Primary BG", colorIndex: 0, colorsText: $colorsText)
-            ClickableColorSquare(name: "Secondary BG", colorIndex: 1, colorsText: $colorsText)
-            ClickableColorSquare(name: "Primary Text", colorIndex: 2, colorsText: $colorsText)
-            ClickableColorSquare(name: "Secondary Text", colorIndex: 3, colorsText: $colorsText)
+        HStack(alignment: .top, spacing: 8) {
+            ClickableColorSquare(name: "Primary background", colorIndex: 0, colorsText: $colorsText)
+            ClickableColorSquare(name: "Secondary background", colorIndex: 1, colorsText: $colorsText)
+            ClickableColorSquare(name: "Primary text", colorIndex: 2, colorsText: $colorsText)
+            ClickableColorSquare(name: "Secondary text", colorIndex: 3, colorsText: $colorsText)
             ClickableColorSquare(name: "Accent", colorIndex: 4, colorsText: $colorsText)
         }
         .frame(maxWidth: .infinity, alignment: .center)
@@ -475,163 +297,88 @@ struct InteractiveThemeColorDemo: View {
 }
 
 struct ThemeCustomizationView: View {
-    @AppStorage("settings.interface.animationEnabled") private var animationEnabled: Bool = true
-    @Environment(\.colorScheme) var colorScheme
+    @Environment(\.colorScheme) private var colorScheme
     @ObservedObject private var themeManager = ThemeManager.shared
-    @State private var colorsText: String = ""
-    @State private var showingSaved = false
-    @State private var showingError = false
-    @State private var errorMessage = ""
-    
-    private var isDark: Bool { colorScheme == .dark }
-    
+    @State private var drafts: [ColorScheme: String] = [:]
+    @State private var copied = false
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 20) {
+        let appearance = colorScheme
+        let saved = ThemeColors.getCurrentColorsString(for: appearance)
+        let text = Binding<String>(
+            get: { drafts[appearance] ?? saved },
+            set: { drafts[appearance] = $0; copied = false }
+        )
+        let palette = ThemePalette(text.wrappedValue)
+        let canSave = palette != nil && palette != ThemePalette(saved)
 
-            InteractiveThemeColorDemo(colorsText: $colorsText)
+        VStack(alignment: .leading, spacing: 12) {
+            InteractiveThemeColorDemo(colorsText: palette == nil ? .constant(saved) : text)
+                .id(appearance)
+                .disabled(palette == nil)
 
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Color String")
-                    .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-                    .font(.subheadline)
-                    .fontWeight(.medium)
+            TextField("Color String", text: text, prompt: Text(verbatim: "#RRGGBB, …"))
+                .labelsHidden()
+                .textFieldStyle(.roundedBorder)
+                .font(.system(.body, design: .monospaced))
+                .lineLimit(1)
+                .help("Enter exactly 5 hex colors separated by commas in the order above")
+                .onSubmit { save(appearance) }
 
-                HStack {
-                    TextField("Enter exactly 5 hex colors separated by commas in the order above", text: $colorsText)
-                        .textFieldStyle(RoundedTextFieldStyle())
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-                        .font(.system(.caption, design: .monospaced))
-
-                    if showingSaved {
-                        Image(systemName: "checkmark")
-                            .foregroundStyle(.green)
-                            .font(.caption)
-                            .transition(.opacity)
-                            .padding(.leading, 5)
-                    }
-                }
-            }
-            
-            HStack {
-                Spacer()
-                HStack(spacing: 10) {
-                    Button("Save") {
-                        withAnimation(.easeInOut(duration: animationEnabled ? 0.2 : 0)) {
-                            saveColors()
-                        }
-
-                    }
-                    Divider().frame(height: 10)
-                    Button("Copy") {
-                        withAnimation(.easeInOut(duration: animationEnabled ? 0.2 : 0)) {
-                            copyToClipboard(colorsText)
-                            showSuccess()
-                        }
-                    }
-                    Divider().frame(height: 10)
-                    Button("Reset") {
-                        withAnimation(.easeInOut(duration: animationEnabled ? 0.2 : 0)) {
-                            resetColors()
-                        }
-
-                    }
-                }
-                .controlSize(.small)
-                .buttonStyle(.plain)
-                .foregroundStyle(theme(for: colorScheme).accent)
-                .padding(.vertical, 8)
-                .padding(.horizontal, 14)
-                .controlGroup(Capsule(style: .continuous), level: .primary)
-                Spacer()
-            }
-
-            if showingError {
-                Text(errorMessage)
-                    .font(.caption)
+            if palette == nil {
+                Label("Use five #RRGGBB colors separated by commas.", systemImage: "exclamationmark.triangle")
                     .foregroundStyle(.red)
-                    .transition(.opacity)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
-        }
-        .padding()
-        .onAppear {
-            loadCurrentColors()
-        }
-        .onChange(of: colorScheme) { _ in
-            loadCurrentColors()
-        }
-    }
-    
-    private func loadCurrentColors() {
-        colorsText = ThemeColors.getCurrentColorsString(for: colorScheme)
-        clearMessages()
-    }
-    
-    private func saveColors() {
-        let colors = colorsText.components(separatedBy: ",").map { $0.trimmingCharacters(in: .whitespaces) }
-        
-        if colors.count != 5 {
-            showError("Please provide exactly 5 hex colors separated by commas.")
-            return
-        }
-        
-        for (index, color) in colors.enumerated() {
-            if !isValidHexColor(color) {
-                showError("Color #\(index + 1) '\(color)' is not a valid hex color. Use format #rrggbb")
-                return
+            HStack {
+                Menu("Reset") {
+                    Button("Reset Current Appearance") {
+                        ThemeColors.save("", for: appearance)
+                        drafts[appearance] = nil
+                        copied = false
+                    }
+                    Button("Reset Both Appearances") {
+                        ThemeColors.resetToDefaults()
+                        drafts.removeAll()
+                        copied = false
+                    }
+                }
+                .fixedSize()
+                Spacer()
+                Button {
+                    guard let palette else { return }
+                    copyToClipboard(palette.text)
+                    copied = true
+                } label: {
+                    Label("Copy", systemImage: copied ? "checkmark" : "doc.on.doc")
+                }
+                .disabled(palette == nil)
+                if drafts[appearance] != nil {
+                    Button("Cancel") {
+                        drafts[appearance] = nil
+                        copied = false
+                    }
+                }
+                Button("Save") { save(appearance) }
+                    .keyboardShortcut("s", modifiers: .command)
+                    .disabled(!canSave)
             }
+            .buttonStyle(.bordered)
         }
-        
-        if isDark {
-            ThemeColors.saveCustomColors(dark: colorsText, light: ThemeColors.getCurrentColorsString(for: .light))
-        } else {
-            ThemeColors.saveCustomColors(dark: ThemeColors.getCurrentColorsString(for: .dark), light: colorsText)
-        }
-        
-        showSuccess()
-    }
-    
-    private func resetColors() {
-        ThemeColors.resetToDefaults()
-        loadCurrentColors()
-        showSuccess()
-    }
-    
-    private func isValidHexColor(_ hex: String) -> Bool {
-        let trimmed = hex.trimmingCharacters(in: .whitespaces)
-        
-        // Check format: #rrggbb (7 characters total)
-        guard trimmed.hasPrefix("#") && trimmed.count == 7 else {
-            return false
-        }
-        
-        let hexPart = String(trimmed.dropFirst())
-        return hexPart.allSatisfy { $0.isHexDigit }
-    }
-    
-    private func showError(_ message: String) {
-        errorMessage = message
-        showingError = true
-        showingSaved = false
-        
-        DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
-            clearMessages()
+        .onChange(of: colorScheme) { _ in copied = false }
+        .task(id: copied) {
+            guard copied else { return }
+            do { try await Task.sleep(for: .milliseconds(1500)) } catch { return }
+            copied = false
         }
     }
-    
-    private func showSuccess() {
-        showingSaved = true
-        showingError = false
-        
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-            clearMessages()
+
+    private func save(_ appearance: ColorScheme) {
+        guard let draft = drafts[appearance], let palette = ThemePalette(draft) else { return }
+        if palette != ThemePalette(ThemeColors.getCurrentColorsString(for: appearance)) {
+            ThemeColors.save(palette.text, for: appearance)
         }
-    }
-    
-    private func clearMessages() {
-        withAnimation(.easeInOut(duration: 0.3)) {
-            showingSaved = false
-            showingError = false
-        }
+        drafts[appearance] = nil
     }
 }

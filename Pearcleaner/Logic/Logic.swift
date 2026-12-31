@@ -1,3 +1,4 @@
+// Modified for the personal Pear Review build on 2026-12-29.
 //
 //  Logic.swift
 //  Pearcleaner
@@ -6,6 +7,7 @@
 //
 
 import AlinFoundation
+import Darwin
 import Foundation
 import ServiceManagement
 import SwiftUI
@@ -36,6 +38,14 @@ extension String {
     }
 }
 
+private extension Array where Element == AppInfo {
+    func sortedByAppName() -> [AppInfo] {
+        map { (app: $0, key: $0.appName.sortKey) }
+            .sorted { AppNameOrder.ascending($0.key, $1.key) }
+            .map(\.app)
+    }
+}
+
 /// Creates optimally-sized chunks for parallel processing based on system capabilities
 /// - Parameters:
 ///   - array: The array to chunk
@@ -48,256 +58,159 @@ func createOptimalChunks<T>(from array: [T], minChunkSize: Int = 10, maxChunkSiz
     return array.chunked(into: chunkSize)
 }
 
-/// Flush bundle caches for the given app paths to ensure fresh version info
-/// - Parameter apps: Array of AppInfo objects whose bundles should have caches flushed
-/// - Discussion: (NS)Bundle caches Info.plist data. After app updates, old version info may be
-///               returned. Flushing the cache using private API ensures current data is read.
-func flushBundleCaches(for apps: [AppInfo]) {
-    for app in apps {
-        autoreleasepool {
-            guard let bundle = Bundle(url: app.path) else { return }
-            if let bundleRef = CFBundleCreate(nil, bundle.bundleURL as CFURL) {
-                _CFBundleFlushBundleCaches(bundleRef)
+/// Workers compute each sort key once. Coalesce discovery and metadata
+/// separately, leaving any rows changed by the user during a scan intact.
+private struct AppListStream {
+    let names: AppListDelivery<(app: AppInfo, key: String)>
+    let details: AppListDelivery<AppInfo>
+
+    @MainActor
+    init(state: AppState, progress: Progress) {
+        var keys: [String: String] = [:]
+        names = AppListDelivery(progress: progress) { rows in
+            for row in rows { keys[row.app.appName] = row.key }
+            let all = state.sortedApps + rows.map(\.app)
+            state.sortedApps = all.sorted {
+                AppNameOrder.ascending(keys[$0.appName] ?? $0.appName, keys[$1.appName] ?? $1.appName)
+            }
+        }
+        details = AppListDelivery(progress: progress) { rows in
+            let updates = Dictionary(rows.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
+            state.sortedApps = state.sortedApps.map { row in
+                guard row.metadataPending, var info = updates[row.id] else { return row }
+                info.fileSize = row.fileSize
+                info.fileIcon = row.fileIcon
+                return info
             }
         }
     }
 }
 
-/// Flush bundle cache for a specific path (without requiring AppInfo object)
-/// Used when loading newly installed apps where bundle cache might be stale
-func flushBundleCache(for path: URL) {
-    autoreleasepool {
-        if let bundleRef = CFBundleCreate(nil, path as CFURL) {
-            _CFBundleFlushBundleCaches(bundleRef)
-        }
-    }
-}
-
-/// Load apps from specified folder paths and update AppState
-/// This is the main entry point for loading/refreshing apps
-/// Apps stream into AppState.shared.sortedApps progressively as chunks complete
-/// - Parameter useStreaming: If true, uses two-phase streaming (fast initial load). If false, loads full AppInfo immediately.
+/// All refresh paths share one owner. A cancelled load cannot replace a newer
+/// folder selection, finish its progress indicator or trigger an updater scan.
 func loadApps(folderPaths: [String], useStreaming: Bool = false) {
-    // Clear array immediately before loading
     Task { @MainActor in
-        AppState.shared.sortedApps = []
-    }
-
-    DispatchQueue.global(qos: .userInitiated).async {
-        // getSortedApps now streams results to AppState.shared.sortedApps (or returns full array if not streaming)
-        let apps = getSortedApps(paths: folderPaths, useStreaming: useStreaming)
-
-        // If not streaming, update AppState with sorted results
-        if !useStreaming {
-            Task { @MainActor in
-                AppState.shared.sortedApps = apps
-            }
-        }
-
-        Task { @MainActor in
-            AppState.shared.restoreZombieAssociations()
-        }
+        await loadAppsAsync(folderPaths: folderPaths, useStreaming: useStreaming)
     }
 }
 
-// Awaitable version that waits for apps to finish loading
-// Note: With streaming, this still clears and starts loading but doesn't wait for completion
-func loadAppsAsync(folderPaths: [String], useStreaming: Bool = false) async {
-    // Clear array immediately before loading
-    await MainActor.run {
-        AppState.shared.sortedApps = []
-    }
-
-    // Load apps on background thread (streams results or returns full array)
-    let apps = await Task.detached(priority: .userInitiated) {
-        getSortedApps(paths: folderPaths, useStreaming: useStreaming)
+@MainActor
+@discardableResult
+func loadAppsAsync(folderPaths: [String], useStreaming: Bool = false,
+                   state: AppState = .shared) async -> Bool {
+    let request = Progress(totalUnitCount: -1)
+    state.appLoad?.cancel()
+    state.appLoad = request
+    state.isLoadingApps = true
+    state.appListIssues = []
+    state.sortedApps = []
+    let listing = await Task.detached(priority: .userInitiated) {
+        return ApplicationFolders.list(in: folderPaths, cancellation: request, excluding: isRestricted(atPath:))
     }.value
+    guard state.appLoad === request, !request.isCancelled else { return false }
+    state.appListIssues = listing.issues
 
-    // If not streaming, update AppState with sorted results
+    let stream = useStreaming ? AppListStream(state: state, progress: request) : nil
+    let apps = await Task.detached(priority: .userInitiated) {
+        getSortedApps(listing.apps, stream: stream, request: request, state: state)
+    }.value
+    guard state.appLoad === request, !request.isCancelled else { return false }
     if !useStreaming {
-        await MainActor.run {
-            AppState.shared.sortedApps = apps
+        state.sortedApps = apps
+        state.isLoadingApps = false
+        if UserDefaults.standard.object(forKey: "settings.updater.loadOnStartup") as? Bool ?? false {
+            NotificationCenter.default.post(name: NSNotification.Name("AllAppsFullyLoaded"), object: nil)
         }
     }
-
-    // Update AppState on MainActor
-    await MainActor.run {
-        AppState.shared.restoreZombieAssociations()
-    }
+    return true
 }
 
+// In streaming mode the final delivery of the mini rows owns the transition
+// to a ready list. Linked files are only inspected when reviewing their app.
+private func getSortedApps(_ apps: [URL], stream: AppListStream?, request: Progress, state: AppState) -> [AppInfo] {
+    guard !request.isCancelled else { return [] }
+    let metadataDictionary = stream != nil ? [:] : getMDLSMetadata(for: apps.map { $0.path }) ?? [:]
+    guard !request.isCancelled else { return [] }
 
-// Get all apps from /Applications and ~/Applications
-/// - Parameter useStreaming: If true, uses two-phase streaming (AppInfoMini → full AppInfo). If false, loads full AppInfo immediately.
-/// - Returns: Array of AppInfo. Empty if streaming (results delivered via AppState updates), populated if not streaming.
-func getSortedApps(paths: [String], useStreaming: Bool = false) -> [AppInfo] {
-    @AppStorage("settings.updater.loadOnStartup") var loadUpdatesOnStartup: Bool = true
-
-    let fileManager = FileManager.default
-    var apps: [URL] = []
-
-    func collectAppPaths(at directoryPath: String) {
-        let queue = DispatchQueue(label: "com.pearcleaner.filetree", qos: .userInitiated, attributes: .concurrent)
+    if let stream {
+        let chunks = createOptimalChunks(from: apps, minChunkSize: 10, maxChunkSize: 40)
         let group = DispatchGroup()
-        let appsQueue = DispatchQueue(label: "com.pearcleaner.apps.collection")
-
-        func collectAppPathsParallel(at directoryPath: String) {
-            do {
-                let appURLs = try fileManager.contentsOfDirectory(
-                    at: URL(fileURLWithPath: directoryPath),
-                    includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
-                    options: [])
-
-                var foundApps: [URL] = []
-                var subdirectories: [URL] = []
-
-                // Separate apps from subdirectories in one pass
-                for appURL in appURLs {
-                    let resourceValues = try? appURL.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-                    let isDirectory = resourceValues?.isDirectory ?? false
-                    let isSymlink = resourceValues?.isSymbolicLink ?? false
-
-                    if appURL.pathExtension == "app" && !isRestricted(atPath: appURL) && !isSymlink {
-                        foundApps.append(appURL)
-                    } else if isDirectory && !isSymlink {
-                        subdirectories.append(appURL)
+        let results = DispatchQueue(label: "local.tools.PearReview.appRows")
+        var allMiniInfos: [AppInfoMini] = []
+        let started = DispatchTime.now()
+        for chunk in chunks {
+            DispatchQueue.global(qos: .userInitiated).async(group: group) {
+                guard !request.isCancelled else { return }
+                let batch: [AppInfoMini] = chunk.compactMap { url in
+                    guard !request.isCancelled else { return nil }
+                    return autoreleasepool {
+                        MetadataAppInfoFetcher.getAppInfoMini(fromMetadata: [:], atPath: url)
                     }
                 }
-
-                // Add found apps to the main collection
-                if !foundApps.isEmpty {
-                    appsQueue.sync {
-                        apps.append(contentsOf: foundApps)
-                    }
-                }
-
-                // Process subdirectories in parallel
-                for subdirectory in subdirectories {
-                    group.enter()
-                    queue.async {
-                        collectAppPathsParallel(at: subdirectory.path)
-                        group.leave()
-                    }
-                }
-
-            } catch {
-                printOS("Error: \(error)")
+                results.sync { allMiniInfos.append(contentsOf: batch) }
+                let rows = batch.map { (app: $0.toAppInfo(), key: $0.appName.sortKey) }
+                DispatchQueue.main.async { stream.names.append(rows) }
             }
         }
 
-        // Start the parallel collection
-        group.enter()
-        queue.async {
-            collectAppPathsParallel(at: directoryPath)
-            group.leave()
-        }
-
-        group.wait()
-    }
-
-    // Collect system applications
-    paths.forEach { path in
-        if fileManager.fileExists(atPath: path) {
-            collectAppPaths(at: path)
-        }
-    }
-
-    // === DEBUG: Duplicate AppCleaner for testing high app counts ===
-#if DEBUG
-//    if let appCleanerURL = apps.first(where: { $0.lastPathComponent == "AppCleaner.app" }) {
-//        print("🧪 TEST MODE: Duplicating AppCleaner 150 times for stress testing")
-//        // Simply add the same URL 150 times - they'll get unique UUIDs but share metadata
-//        for _ in 1...150 {
-//            apps.append(appCleanerURL)
-//        }
-//        print("🧪 Total apps after duplication: \(apps.count)")
-//    }
-#endif
-    // === END DEBUG ===
-
-    // Convert collected paths to string format for metadata query
-    let combinedPaths = apps.map { $0.path }
-
-    // Get metadata for all collected app paths
-    var metadataDictionary: [String: [String: Any]] = [:]
-
-    if let metadata = getMDLSMetadata(for: combinedPaths) {
-        metadataDictionary = metadata
-    }
-
-    if useStreaming {
-        // === STREAMING MODE: Two-phase streaming for fast initial load ===
-        // === PHASE 1: Stream AppInfoMini as chunks complete (progressive loading) ===
-        Task.detached(priority: .userInitiated) {
-            let chunks = createOptimalChunks(from: apps, minChunkSize: 10, maxChunkSize: 40)
-            let queue = DispatchQueue(label: "com.pearcleaner.appinfo.mini", qos: .userInitiated, attributes: .concurrent)
-            let group = DispatchGroup()
-
-            var allMiniInfos: [AppInfoMini] = []
-            let resultsQueue = DispatchQueue(label: "com.pearcleaner.appinfo.mini.results")
-
-            for chunk in chunks {
-                group.enter()
-                queue.async {
-                    autoreleasepool {
-                        let chunkMiniInfos: [AppInfoMini] = chunk.compactMap { appURL in
-                            autoreleasepool {
-                                let appPath = appURL.path
-
-                                // Use mini version for fast initial load
-                                if let appMetadata = metadataDictionary[appPath] {
-                                    return MetadataAppInfoFetcher.getAppInfoMini(fromMetadata: appMetadata, atPath: appURL)
-                                } else {
-                                    // Fallback to full version if no metadata
-                                    return AppInfoFetcher.getAppInfo(atPath: appURL)?.toMini()
-                                }
-                            }
-                        }
-
-                        resultsQueue.sync {
-                            allMiniInfos.append(contentsOf: chunkMiniInfos)
-                        }
-
-                        // Stream to UI as each chunk completes
-                        let currentBatch = chunkMiniInfos.map { $0.toAppInfo() }
-                        Task { @MainActor in
-                            AppState.shared.sortedApps.append(contentsOf: currentBatch)
-                            // Sort after each addition to maintain alphabetical order
-                            AppState.shared.sortedApps.sort { $0.appName.sortKey < $1.appName.sortKey }
-                        }
-                    }
-                    group.leave()
-                }
+        group.notify(queue: .global(qos: .utility)) {
+            guard !request.isCancelled else { return }
+            let discovered = results.sync { allMiniInfos }
+            // All row deliveries were enqueued before this block on the same queue.
+            DispatchQueue.main.async {
+                guard !request.isCancelled else { return }
+                stream.names.finish()
+                state.isLoadingApps = false
+                #if DEBUG
+                let ms = (DispatchTime.now().uptimeNanoseconds - started.uptimeNanoseconds) / 1_000_000
+                GlobalConsoleManager.shared.appendOutput("App list: \(discovered.count) rows in \(ms) ms\n", source: CurrentPage.applications.title)
+                #endif
             }
 
-            // Wait for all chunks to complete before launching Phase 2
-            group.notify(queue: DispatchQueue.global(qos: .utility)) {
-                // === PHASE 2: Background upgrade to full AppInfo (expensive operations) ===
-                for mini in allMiniInfos {
-                    autoreleasepool {
-                        // Upgrade mini to full AppInfo with all expensive properties
-                        let fullAppInfo = MetadataAppInfoFetcher.upgradeToFullAppInfo(mini: mini)
-
-                        // Update sorted array on main thread using path as stable identifier
-                        Task { @MainActor in
-                            if let targetIndex = AppState.shared.sortedApps.firstIndex(where: { $0.path == mini.path }) {
-                                AppState.shared.sortedApps[targetIndex] = fullAppInfo
-                            }
-                        }
+            // Bound bundle reads separately from discovery. Reuse the metadata
+            // query and update several rows together to avoid re-rendering every row.
+            let metadata = getMDLSMetadata(for: discovered.map { $0.path.path }) ?? [:]
+            guard !request.isCancelled else { return }
+            let plan = AppListSizePlan(hints: discovered.map {
+                metadata[$0.path.path]?["kMDItemLogicalSize"] as? Int64 ?? 0
+            })
+            DispatchQueue.concurrentPerform(iterations: plan.workers) { _ in
+                var updates: [AppInfo] = []
+                var lastDelivery = DispatchTime.now()
+                func deliver() {
+                    guard !updates.isEmpty else { return }
+                    DispatchQueue.main.async { [updates] in stream.details.append(updates) }
+                    updates.removeAll(keepingCapacity: true)
+                    lastDelivery = .now()
+                }
+                while let index = plan.next() {
+                    guard !request.isCancelled else { return }
+                    let mini = discovered[index]
+                    updates.append(autoreleasepool {
+                        MetadataAppInfoFetcher.upgradeToFullAppInfo(
+                            mini: mini, metadata: metadata[mini.path.path] ?? [:],
+                            cancellation: request, sizeWork: plan.work(for: index))
+                    })
+                    // A large app should appear as soon as measured, without
+                    // waiting for another five large bundles to finish.
+                    if updates.count == 6 || DispatchTime.now() >= lastDelivery + .milliseconds(150) {
+                        deliver()
                     }
                 }
-
-                // Notify that all apps are fully loaded with complete AppInfo (if setting enabled)
-                Task { @MainActor in
-                    let loadOnStartup = UserDefaults.standard.object(forKey: "settings.updater.loadOnStartup") as? Bool ?? true
-                    if loadOnStartup {
-                        NotificationCenter.default.post(name: NSNotification.Name("AllAppsFullyLoaded"), object: nil)
-                    }
+                deliver()
+            }
+            DispatchQueue.main.async {
+                guard !request.isCancelled else { return }
+                stream.details.finish()
+                #if DEBUG
+                let ms = (DispatchTime.now().uptimeNanoseconds - started.uptimeNanoseconds) / 1_000_000
+                GlobalConsoleManager.shared.appendOutput("App details: \(discovered.count) apps in \(ms) ms\n", source: CurrentPage.applications.title)
+                #endif
+                if UserDefaults.standard.object(forKey: "settings.updater.loadOnStartup") as? Bool ?? false {
+                    NotificationCenter.default.post(name: NSNotification.Name("AllAppsFullyLoaded"), object: nil)
                 }
             }
         }
-
-        // Return empty array - results will stream in via AppState updates
         return []
     } else {
         // === FULL MODE: Load complete AppInfo immediately (for Updater, post-uninstall, etc.) ===
@@ -313,13 +226,14 @@ func getSortedApps(paths: [String], useStreaming: Bool = false) -> [AppInfo] {
             queue.async {
                 autoreleasepool {
                     let chunkFullInfos: [AppInfo] = chunk.compactMap { appURL in
-                        autoreleasepool {
+                        guard !request.isCancelled else { return nil }
+                        return autoreleasepool {
                             let appPath = appURL.path
 
                             // Load full AppInfo with all expensive properties
                             if let appMetadata = metadataDictionary[appPath],
                                let mini = MetadataAppInfoFetcher.getAppInfoMini(fromMetadata: appMetadata, atPath: appURL) {
-                                return MetadataAppInfoFetcher.upgradeToFullAppInfo(mini: mini)
+                                return MetadataAppInfoFetcher.upgradeToFullAppInfo(mini: mini, metadata: appMetadata, cancellation: request)
                             } else {
                                 // Fallback to direct full version
                                 return AppInfoFetcher.getAppInfo(atPath: appURL)
@@ -337,123 +251,31 @@ func getSortedApps(paths: [String], useStreaming: Bool = false) -> [AppInfo] {
 
         group.wait()
 
-        // Notify that all apps are fully loaded (if setting enabled)
-        Task { @MainActor in
-            if loadUpdatesOnStartup {
-                NotificationCenter.default.post(name: NSNotification.Name("AllAppsFullyLoaded"), object: nil)
-            }
-        }
-
         // Sort alphabetically and return
-        return allFullInfos.sorted { $0.appName.sortKey < $1.appName.sortKey }
+        return allFullInfos.sortedByAppName()
     }
 }
 
-// Get directory path for darwin cache and temp directories
+/// Resolve both roots without launching a shell on the caller's thread.
 func darwinCT() -> (String, String) {
-    let command = "echo $(getconf DARWIN_USER_CACHE_DIR) $(getconf DARWIN_USER_TEMP_DIR)"
-//    let command = "echo $(realpath $(getconf DARWIN_USER_CACHE_DIR)) $(realpath $(getconf DARWIN_USER_TEMP_DIR))"
-    let process = Process()
-    process.launchPath = "/bin/bash"
-    process.arguments = ["-c", command]
-
-    let pipe = Pipe()
-    process.standardOutput = pipe
-    process.launch()
-
-    let data = pipe.fileHandleForReading.readDataToEndOfFile()
-    guard
-        let output = String(data: data, encoding: .utf8)?.trimmingCharacters(
-            in: .whitespacesAndNewlines)
-    else {
-        printOS("Could not get DARWIN_USER_CACHE_DIR or DARWIN_USER_TEMP_DIR")
-        return ("", "")
+    func directory(_ name: Int32) -> String {
+        let length = confstr(name, nil, 0)
+        guard length > 1 else { return "" }
+        var path = [CChar](repeating: 0, count: length)
+        guard confstr(name, &path, length) == length else { return "" }
+        let value = FileManager.default.string(withFileSystemRepresentation: path, length: length - 1)
+        return value.hasPrefix("/") ? value : ""
     }
-
-    let paths = output.split(separator: " ").map(String.init)
-    guard paths.count >= 2 else {
-        printOS("Could not parse DARWIN_USER_CACHE_DIR or DARWIN_USER_TEMP_DIR")
-        return ("", "")
-    }
-    return (
-        paths[0].trimmingCharacters(in: .whitespaces), paths[1].trimmingCharacters(in: .whitespaces)
-    )
-}
-
-func listAppSupportDirectories() -> [String] {
-    let fileManager = FileManager.default
-    let home = fileManager.homeDirectoryForCurrentUser
-    let appSupportLocation = home.appendingPathComponent("Library/Application Support").path
-    let exclusions = Set([
-        "MobileSync", ".DS_Store", "Xcode", "SyncServices", "networkserviceproxy", "DiskImages",
-        "CallHistoryTransactions", "App Store", "CloudDocs", "icdd", "iCloud", "Instruments",
-        "AddressBook", "FaceTime", "AskPermission", "CallHistoryDB",
-    ])
-    let exclusionRegex = try! NSRegularExpression(pattern: "\\bcom\\.apple\\b", options: [])
-
-    do {
-        let directoryContents = try fileManager.contentsOfDirectory(atPath: appSupportLocation)
-
-        return directoryContents.compactMap { directoryName in
-            let fullPath = appSupportLocation.appending("/\(directoryName)")
-            var isDirectory: ObjCBool = false
-
-            guard fileManager.fileExists(atPath: fullPath, isDirectory: &isDirectory),
-                  isDirectory.boolValue
-            else {
-                return nil
-            }
-
-            // Check for exclusions using regex and provided list
-            let excludeByRegex =
-            exclusionRegex.firstMatch(
-                in: directoryName, options: [],
-                range: NSRange(location: 0, length: directoryName.utf16.count)) != nil
-            if exclusions.contains(directoryName) || excludeByRegex {
-                return nil
-            }
-            return directoryName
-        }
-    } catch {
-        printOS("Error listing AppSupport directories: \(error.localizedDescription)")
-        return []
-    }
-}
-
-// Load app paths on launch
-func reversePreloader(
-    allApps: [AppInfo], appState: AppState, locations: Locations, fsm: FolderSettingsManager,
-    completion: @escaping () -> Void = {}
-) {
-    @AppStorage("settings.interface.animationEnabled") var animationEnabled: Bool = true
-
-    updateOnMain {
-        appState.leftoverProgress.0 = String(localized: "Finding orphaned files, please wait...")
-    }
-    ReversePathsSearcher(appState: appState, locations: locations, fsm: fsm, sortedApps: allApps)
-        .reversePathsSearch {
-            updateOnMain {
-                //            printOS("Reverse search processed successfully")
-                appState.showProgress = false
-                withAnimation(Animation.easeInOut(duration: animationEnabled ? 0.35 : 0)) {
-                    appState.leftoverProgress.1 = 0.0
-                }
-                appState.leftoverProgress.0 = String(
-                    localized: "Reverse search completed successfully")
-            }
-            completion()
-        }
+    return (directory(_CS_DARWIN_USER_CACHE_DIR), directory(_CS_DARWIN_USER_TEMP_DIR))
 }
 
 // Load item in Files view
 func showAppInFiles(
-    appInfo: AppInfo, appState: AppState, locations: Locations) {
+    appInfo: AppInfo, appState: AppState, locations: Locations, waitForSlowLocations: Bool = false) {
     @AppStorage("settings.interface.animationEnabled") var animationEnabled: Bool = true
     @AppStorage("settings.general.searchSensitivity") var globalSensitivityLevel: SearchSensitivityLevel = .strict
 
     updateOnMain {
-        appState.showProgress = true
-        appState.appInfo = .empty
         appState.selectedItems = []
 
         // Initialize per-app sensitivity from global setting if not already set
@@ -461,122 +283,84 @@ func showAppInFiles(
             appState.perAppSensitivity[appInfo.path.path] = globalSensitivityLevel
         }
 
-        // Initialize the path finder and execute its search.
-        AppPathFinder(appInfo: appInfo, locations: locations, appState: appState, sensitivityOverride: appState.perAppSensitivity[appInfo.path.path]).findPaths()
-
-        appState.appInfo = appInfo
+        let sensitivity = appState.perAppSensitivity[appInfo.path.path]
+        func findFiles(for app: AppInfo) {
+            appState.appInfo = app
+            let finder = AppPathFinder(appInfo: app, locations: locations, appState: appState,
+                                       sensitivityOverride: sensitivity)
+            finder.findPaths(waitForSlowLocations: waitForSlowLocations)
+        }
 
         appState.currentView = .files
-    }
-}
-
-// Move files to trash using Authorization Services so it asks for user password if needed
-func moveFilesToTrash(appState: AppState, at fileURLs: [URL]) -> Bool {
-
-    let validFileURLs = filterValidFiles(fileURLs: fileURLs)  // Filter invalid files
-
-    // Check if there are any valid files to delete
-    guard !validFileURLs.isEmpty else {
-        printOS("No valid files to move to Trash.")
-        return false
-    }
-
-    let result = FileManagerUndo.shared.deleteFiles(at: validFileURLs)
-
-    return result
-}
-
-func moveFilesToTrashCLI(at fileURLs: [URL]) -> Bool {
-
-    let validFileURLs = filterValidFiles(fileURLs: fileURLs)  // Filter invalid files
-
-    // Check if there are any valid files to delete
-    guard !validFileURLs.isEmpty else {
-        printOS("No valid files to move to Trash.")
-        return false
-    }
-
-    let result = FileManagerUndo.shared.deleteFiles(at: validFileURLs, isCLI: true)
-
-    return result
-}
-
-func filterValidFiles(fileURLs: [URL]) -> [URL] {
-    let fileManager = FileManager.default
-    return fileURLs.filter { url in
-
-        // Check if file or folder exists
-        guard fileManager.fileExists(atPath: url.path) else {
-            printOS("Skipping \(url.path): File or folder does not exist.")
-            return false
+        guard appInfo.metadataPending else {
+            findFiles(for: appInfo)
+            return
         }
-
-        // Unlock the file or folder if it is locked
-        if url.isFileLocked {
-            do {
-                try removeImmutableAttribute(from: url)
-                printOS("Unlocked \(url.path).")
-            } catch {
-                printOS("Skipping \(url.path): Failed to unlock file or folder (\(error)).")
-                return false
+        // An early click needs the same app groups, entitlements and team as
+        // a fully loaded row. Leave bundle measurement to the interactive scan.
+        let request = Progress(totalUnitCount: -1)
+        appState.fileScan?.request.cancel()
+        appState.appInfo = appInfo
+        appState.fileScanIssues = []
+        appState.fileScan = FileScanPreview(request: request)
+        DispatchQueue.global(qos: .userInitiated).async {
+            guard !request.isCancelled else { return }
+            let metadata = getMDLSMetadata(for: [appInfo.path.path])?[appInfo.path.path] ?? [:]
+            let app = MetadataAppInfoFetcher.upgradeToFullAppInfo(
+                mini: appInfo.toMini(), metadata: metadata, measureSize: false)
+            DispatchQueue.main.async {
+                guard appState.fileScan?.request === request, !request.isCancelled else { return }
+                findFiles(for: app)
             }
         }
-
-        return true
     }
 }
 
-extension URL {
-    var isFileLocked: Bool {
+/// Cmd-Z and Delete History share the same result. Keep authorization off
+/// the main actor and refresh only after a confirmed change.
+@MainActor
+func restoreRemovedFiles(_ ids: Set<UUID>, appState: AppState, fsm: FolderSettingsManager, locations: Locations) async {
+    let history = UndoHistoryManager.shared
+    guard !appState.isMovingToTrash, !history.isRestoring else { return }
+    let reviewID = appState.fileReviewID
+    let count = await history.restoreRecords(ids) { command in
         do {
-            let fileAttributes = try FileManager.default.attributesOfItem(atPath: self.path)
-            if let isLocked = fileAttributes[.immutable] as? Bool {
-                return isLocked
-            }
+            return try await runSUCommand(command, errorContext: "Restore failed").output
         } catch {
-            printOS("Error checking lock status for \(self.path): \(error)")
+            printOS("Restore failed: \(error.localizedDescription)")
+            return ""
         }
-        return false
     }
-}
+    if history.restoreIssue != nil { appState.showDeleteHistory = true }
+    guard count > 0 else { return }
+    if history.restoreIssue == nil { playTrashSound(undo: true) }
 
-func removeImmutableAttribute(from url: URL) throws {
-    let attributes = [FileAttributeKey.immutable: false]
-    try FileManager.default.setAttributes(attributes, ofItemAtPath: url.path)
-}
-
-// Undo trash action
-func undoTrash() -> Bool {
-    // Check if an undo action is available
-    if FileManagerUndo.shared.undoManager.canUndo {
-        FileManagerUndo.shared.undoManager.undo()
-        playTrashSound(undo: true)
-        return true
-    } else {
-        printOS("Undo Trash Error: No undo action available.")
-        return false
+    let refresh: String
+    switch appState.currentPage {
+    case .plugins: refresh = "PluginsViewShouldRefresh"
+    case .fileSearch: refresh = "FileSearchViewShouldUndo"
+    case .orphans: refresh = "ZombieViewShouldRefresh"
+    case .packages: refresh = "PackagesViewShouldRefresh"
+    case .development: refresh = "DevelopmentViewShouldRefresh"
+    default:
+        loadApps(folderPaths: fsm.folderPaths, useStreaming: true)
+        if appState.currentView == .files, appState.fileReviewID == reviewID,
+           appState.fileScan == nil, !appState.appInfo.bundleIdentifier.isEmpty {
+            showAppInFiles(appInfo: appState.appInfo, appState: appState, locations: locations)
+        }
+        return
     }
+    NotificationCenter.default.post(name: NSNotification.Name(refresh), object: nil)
 }
 
 // Reload apps list
 func reloadAppsList(
-    appState: AppState, fsm: FolderSettingsManager, delay: Double = 0.0,
+    appState: AppState, fsm: FolderSettingsManager,
     completion: @escaping () -> Void = {}
 ) {
-    updateOnBackground(after: delay) {
-        // Clear array before reload
-        updateOnMain {
-            appState.sortedApps = []
-        }
-
-        // Use non-streaming mode for reloads (needs full AppInfo immediately)
-        let apps = getSortedApps(paths: fsm.folderPaths, useStreaming: false)
-
-        // Update appState with sorted results
-        updateOnMain {
-            appState.sortedApps = apps
-            completion()
-        }
+    Task { @MainActor in
+        guard !Task.isCancelled, await loadAppsAsync(folderPaths: fsm.folderPaths, state: appState) else { return }
+        completion()
     }
 }
 
@@ -584,30 +368,22 @@ func reloadAppsList(
 
 func handleLaunchMode() {
     var arguments = CommandLine.arguments
-    // Filter out arguments that break CLI commands on startup
-    arguments = arguments.filter {
-        !["-NSDocumentRevisionsDebugMode", "YES", "-AppleTextDirection", "NO"].contains($0)
-    }
-
-    if let langIndex = arguments.firstIndex(of: "-AppleLanguages"), langIndex + 1 < arguments.count {
-        arguments.remove(at: langIndex)
-        arguments.remove(at: langIndex)
+    let appKitOptions = ["-NSDocumentRevisionsDebugMode", "-AppleTextDirection", "-AppleLanguages"]
+    while arguments.count >= 3 && appKitOptions.contains(arguments[1]) {
+        arguments.removeSubrange(1...2)
     }
 
     let termType = ProcessInfo.processInfo.environment["TERM"]
     let isRunningInTerminal = termType != nil && termType != "dumb"
 
     // Check if any CLI command arguments are present (even if not in terminal)
-    // This handles cases like SUDO_ASKPASS where the app is launched without a terminal
-    let cliCommands = ["uninstall", "list", "search", "help", "ask-password"]
+    let cliCommands = ["uninstall", "uninstall-all", "remove-orphaned", "list", "list-orphaned", "help", "-h"]
     let hasCLICommand = arguments.dropFirst().contains { arg in
         cliCommands.contains(arg) || arg.hasPrefix("--")
     }
 
     if isRunningInTerminal || hasCLICommand {
-        let locations = Locations()
-        let fsm = FolderSettingsManager()
-        PearCLI.setupDependencies(locations: locations, fsm: fsm)
+        PearCLI.setupDependencies(locations: Locations(), fsm: .shared)
         do {
             // Drop the program name as to not interfere with argument parsing
             let args = Array(arguments.dropFirst())
@@ -734,7 +510,7 @@ func pruneLanguagesManual(languagesToRemove: [LanguageInfo]) async throws {
     let appName = AppState.shared.appInfo.appName
 
     // Use FileManagerUndo which automatically handles:
-    // - Protected/system-owned files via privileged helper
+    // - Protected files with system authorization when required
     // - Bundled trash organization
     // - Undo support
     let bundleName = "\(appName) - Translations"
@@ -798,7 +574,7 @@ func manageFinderPlugin(install: Bool) {
     let task = Process()
     task.launchPath = "/usr/bin/pluginkit"
 
-    task.arguments = ["-e", "\(install ? "use" : "ignore")", "-i", "com.alienator88.Pearcleaner.FinderOpen"]
+    task.arguments = ["-e", "\(install ? "use" : "ignore")", "-i", "local.tools.PearReview.FinderOpen"]
 
     task.launch()
     task.waitUntilExit()
@@ -889,6 +665,8 @@ private func buildCaskLookupTable() -> [String: CaskMetadata] {
     let caskroomPath = isOSArm() ? "/opt/homebrew/Caskroom/" : "/usr/local/Caskroom/"
     let fileManager = FileManager.default
     var appToCask: [String: CaskMetadata] = [:]
+    // Enumerate receipts at most once, and only if a PKG-based cask needs them.
+    lazy var receipts = Dictionary(uniqueKeysWithValues: PKGManager.getAllPackages().map { ($0.identifier, $0) })
 
     // Safety check
     guard fileManager.fileExists(atPath: caskroomPath) else {
@@ -996,11 +774,8 @@ private func buildCaskLookupTable() -> [String: CaskMetadata] {
                         }
 
                         // PKG-based casks: Extract app bundles from package receipts
-                        // Uses private PackageKit framework to avoid Process() overhead
                         if let pkgutilID = uninstall["pkgutil"] as? String {
-                            // Find package receipt by ID
-                            let allPackages = PKGManager.getAllPackages(volume: "/")
-                            if let receipt = allPackages.first(where: { $0.packageIdentifier() as? String == pkgutilID }) {
+                            if let receipt = receipts[pkgutilID] {
                                 // Get package info to determine install location
                                 guard let packageInfo = PKGManager.getPackageInfo(from: receipt) else {
                                     continue
@@ -1337,36 +1112,47 @@ func removeApp(appState: AppState, withPath path: URL) async {
 //    try newOuterData.write(to: plistURL, options: .atomic)
 //}
 
-// --- Pearcleaner Uninstall ---
-func uninstallPearcleaner(appState: AppState, locations: Locations) {
+// The running copy has no general file selection. Never borrow selectedItems
+// from a different review or start a broad name-based scan on confirmation.
+@MainActor
+func reviewOwnBundle(appState: AppState) {
+    guard !appState.isMovingToTrash, !appState.isArchiving, !UndoHistoryManager.shared.isRestoring else { return }
+    let status = SMAppService.agent(plistName: "local.tools.PearReviewSentinel.plist").status
+    guard status != .enabled, status != .requiresApproval else {
+        showCustomAlert(title: String(localized: "Background monitoring is active"),
+                        message: String(localized: "Turn off Sentinel in Settings before removing this copy."),
+                        style: .warning)
+        return
+    }
+    func failure() {
+        showCustomAlert(title: String(localized: "Removal Failed"),
+                        message: String(localized: "Verify the application in Finder and check its permissions."),
+                        style: .warning)
+    }
+    guard let review = OwnBundleReview(Bundle.main.bundleURL) else { failure(); return }
 
-    // Unload Sentinel Monitor if running
-    launchctl(load: false)
-
-    // Get app info for Pearcleaner
-    let appInfo = AppInfoFetcher.getAppInfo(atPath: Bundle.main.bundleURL)
-
-    // Find application files for Pearcleaner
-    AppPathFinder(
-        appInfo: appInfo!, locations: locations, appState: appState,
-        completion: {
-            // Kill Pearcleaner and tell Finder to trash the files
-            let selectedItemsArray = Array(appState.selectedItems).filter {
-                !$0.path.contains(".Trash")
-            }
-            let result = FileManagerUndo.shared.deleteFiles(at: selectedItemsArray)
-
-            if result {
-                playTrashSound()
-            }
-            exit(0)
-        }
-    ).findPaths()
+    let alert = NSAlert()
+    alert.alertStyle = .warning
+    alert.messageText = String(localized: "Move this copy of Pear Review to the Trash?")
+    alert.informativeText = String(localized: "Preferences and undo history will be kept.") + "\n\n" + review.url.path
+    alert.addButton(withTitle: String(localized: "Cancel"))
+    alert.addButton(withTitle: String(localized: "Move to Trash")).hasDestructiveAction = true
+    guard alert.runModal() == .alertSecondButtonReturn,
+          !appState.isMovingToTrash, !appState.isArchiving, !UndoHistoryManager.shared.isRestoring else { return }
+    appState.isMovingToTrash = true
+    Task { @MainActor in
+        let moved = await FileManagerUndo.shared.moveReviewedFiles(
+            [review.url], reviewed: review.targets, appName: "Pear Review",
+            stillReviewing: { review.isCurrent && appState.isMovingToTrash })
+        appState.isMovingToTrash = false
+        guard moved == [review.url] else { failure(); return }
+        NSApp.terminate(nil)
+    }
 }
 
 // --- Load Plist file with SMAppService ---
 func launchctl(load: Bool, completion: @escaping () -> Void = {}) {
-    let service = SMAppService.agent(plistName: "com.alienator88.PearcleanerSentinel.plist")
+    let service = SMAppService.agent(plistName: "local.tools.PearReviewSentinel.plist")
 
     if load {
         do {
@@ -1385,92 +1171,41 @@ func launchctl(load: Bool, completion: @escaping () -> Void = {}) {
     completion()
 }
 
+// MARK: - Private selection archive
+@MainActor
 func createTarArchive(appState: AppState) {
-    // Filter the array to include only paths under /Users/, /Applications/, or /Library/
-    let allowedPaths = Array(appState.selectedItems).filter {
-        $0.path.starts(with: "/Users/") || $0.path.starts(with: "/Applications/")
-    }
-
-    guard !allowedPaths.isEmpty else {
-        printOS("No valid paths provided.")
-        return
-    }
-
-    // Create save panel
-    let savePanel = NSSavePanel()
-    //    savePanel.allowedContentTypes = [.zip]
-    savePanel.canCreateDirectories = true
-    savePanel.showsTagField = false
-
-    // Set default filename
-    savePanel.nameFieldStringValue = "Bundle-\(appState.appInfo.appName).tar"
-    savePanel.allowedContentTypes = [UTType(filenameExtension: "tar")!]
-
-    // Show save panel
-    let response = savePanel.runModal()
-    guard response == .OK, let finalDestination = savePanel.url else {
-        printOS("Archive export cancelled.")
-        return
-    }
-
-    do {
-        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(
-            "Bundle-" + appState.appInfo.appName)
-
-        // Create a temporary directory to organize the paths
-        try FileManager.default.createDirectory(
-            at: tempDir, withIntermediateDirectories: true, attributes: nil)
-
-        for path in allowedPaths {
-            // Compute the relative path for each file
-            let relativePath: String
-            if path.path.starts(with: "/Users/") {
-                relativePath = String(path.path.dropFirst("/Users/".count))
-            } else if path.path.starts(with: "/Applications/") {
-                relativePath = "Applications/" + String(path.path.dropFirst("/Applications/".count))
-            } else {
-                continue
+    guard !appState.isArchiving, !appState.isMovingToTrash, !appState.selectedItems.isEmpty else { return }
+    let selected = appState.selectedItems
+    let reviewed = appState.appInfo.reviewedFiles
+    let generation = appState.fileReviewID
+    let panel = NSSavePanel()
+    panel.canCreateDirectories = true
+    panel.showsTagField = false
+    panel.nameFieldStringValue = ReviewArchive.name(for: appState.appInfo.appName)
+    if let tar = UTType(filenameExtension: "tar") { panel.allowedContentTypes = [tar] }
+    panel.message = String(localized: "The archive includes the selected files, their contents and paths.")
+    guard panel.runModal() == .OK, let output = panel.url else { return }
+    guard appState.fileReviewID == generation, appState.selectedItems == selected,
+          !appState.isMovingToTrash, !appState.isArchiving else { return }
+    appState.isArchiving = true
+    Task { @MainActor in
+        defer { appState.isArchiving = false }
+        do {
+            try await ReviewArchive.save(selected, reviewed: reviewed, to: output)
+            NSWorkspace.shared.activateFileViewerSelecting([output])
+        } catch {
+            let message: String
+            switch error {
+            case ReviewArchive.Failure.unsafeSelection:
+                message = String(localized: "Select files in your home folder, Applications or Library.")
+            case ReviewArchive.Failure.destinationInsideSelection:
+                message = String(localized: "Choose a location outside the selected folders.")
+            case ReviewArchive.Failure.changed:
+                message = String(localized: "The selection or destination changed. Review the files again.")
+            default:
+                message = String(localized: "Check file access and available disk space.")
             }
-
-            // Create subdirectories as needed in the temporary directory
-            let destinationPath = tempDir.appendingPathComponent(relativePath)
-            try FileManager.default.createDirectory(
-                at: destinationPath.deletingLastPathComponent(), withIntermediateDirectories: true,
-                attributes: nil)
-
-            // Copy the file to the corresponding relative path in the temporary directory
-            try FileManager.default.copyItem(at: path, to: destinationPath)
+            showCustomAlert(title: String(localized: "Could not save archive"), message: message, style: .warning)
         }
-
-        // Use `ditto` to create the tar archive
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
-        process.arguments = [
-            "-c", "-k", "--sequesterRsrc", "--keepParent", tempDir.path, finalDestination.path,
-        ]
-
-        let pipe = Pipe()
-        process.standardError = pipe
-
-        try process.run()
-        process.waitUntilExit()
-
-        // Check for process errors
-        if process.terminationStatus != 0 {
-            let errorData = pipe.fileHandleForReading.readDataToEndOfFile()
-            let errorMessage = String(data: errorData, encoding: .utf8) ?? "Unknown error"
-            throw NSError(
-                domain: "com.alienator88.Pearcleaner.archiveExport",
-                code: Int(process.terminationStatus),
-                userInfo: [NSLocalizedDescriptionKey: errorMessage])
-        }
-
-        // Clean up the temporary directory
-        try FileManager.default.removeItem(at: tempDir)
-
-        printOS("Archive created successfully at \(finalDestination.path)")
-
-    } catch {
-        printOS("Error creating tar archive: \(error)")
     }
 }

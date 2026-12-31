@@ -1,3 +1,4 @@
+// Modified for the personal Pear Review build on 2026-12-29.
 //
 //  About.swift
 //  Pearcleaner
@@ -9,116 +10,118 @@ import SwiftUI
 import AlinFoundation
 
 struct AboutSettingsTab: View {
-    @EnvironmentObject var appState: AppState
-    @Environment(\.colorScheme) var colorScheme
-    @State private var disclose = false
-    @State private var discloseCredits = false
+    @State private var showLicenses = false
     @State private var isResetting = false
+    @State private var notice: TransferNotice?
+
+    private static let backup = SettingsBackup(
+        pageIDs: Set(CurrentPage.allCases.map(\.rawValue)),
+        sensitivities: Set(SearchSensitivityLevel.allCases.map(\.rawValue)),
+        appSortOptions: Set(SortOption.allCases.map(\.rawValue)),
+        fileSortOptions: Set(SortOptionList.allCases.map(\.rawValue)),
+        updateCategories: Set(UpdateSource.allCases.map(\.rawValue))
+    )
+
+    private enum TransferNotice {
+        case review(SettingsBackup.Preview)
+        case failure(title: Text, message: String)
+
+        var title: Text {
+            switch self {
+            case .review: Text("Import Settings?")
+            case .failure(let title, _): title
+            }
+        }
+    }
 
     var body: some View {
-
-        VStack(alignment: .center) {
-
-            VStack(spacing: 10) {
-                Image(nsImage: NSApp.applicationIconImage)
-                Text(Bundle.main.name)
-                    .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-                    .font(.title)
-                    .bold()
-                HStack {
-                    Text("Version \(Bundle.main.version)")
-                    Text("(Build \(Bundle.main.buildVersion))")
-                        .font(.footnote)
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
+        SettingsForm {
+            SettingsSection {
+                HStack(spacing: 16) {
+                    Image(nsImage: NSApp.applicationIconImage)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 72, height: 72)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(Bundle.main.name).font(.title2).bold()
+                        HStack(spacing: 4) {
+                            Text("Version \(Bundle.main.version)")
+                            Text(verbatim: "(\(Bundle.main.buildVersion))")
+                        }
+                        .monospacedDigit()
+                        .textSelection(.enabled)
+                        Link("Based on Pearcleaner by Alin Lupascu", destination: LicenseDocument.upstream)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .help("Upstream Repository")
+                    }
                 }
-                .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .settingsAnchor(.version)
 
-                Text("Made with ❤️ by Alin Lupascu").foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText).font(.footnote)
-
-            }
-            .padding(.vertical, 50)
-
-
-            VStack(spacing: 20) {
-                // GitHub
-                PearGroupBox(header: { Text("Support").foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText).font(.title) }, content: {
-                    HStack{
-                        Image(systemName: "ant")
-                            .resizable()
-                            .scaledToFit()
-                            .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-                            .frame(width: 20, height: 20)
-                            .padding(.trailing)
-
-                        VStack(alignment: .leading){
-                            Text("Submit a bug or feature request")
-                                .font(.title3)
-                                .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-
-                        }
-                        Spacer()
-                        Button {
-                            NSWorkspace.shared.open(URL(string: "https://github.com/alienator88/Pearcleaner/issues/new/choose")!)
-                        } label: {
-                            Text("View")
-                        }
-                        .controlSize(.small)
-                        .buttonStyle(.plain)
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).accent)
-                        .padding(.vertical, 8)
-                        .padding(.horizontal, 14)
-                        .controlGroup(Capsule(style: .continuous), level: .primary)
-                    }
-
-                })
-
-                // Translators
-                PearGroupBox(header: { Text("Translation").foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText).font(.title) }, content: {
-                    HStack{
-                        Image(systemName: "globe")
-                            .resizable()
-                            .scaledToFit()
-                            .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-                            .frame(width: 20, height: 20)
-                            .padding(.trailing)
-
-                        VStack(alignment: .leading, spacing: 10){
-                            Text("A **huge** thank you to everyone who has contributed so far!")
-                                .font(.title3)
-                                .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-                            Text(translators)
-                                .font(.callout)
-                                .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-
-                        }
-
-                        Spacer()
-                        Button {
-                            NSWorkspace.shared.open(URL(string: "https://github.com/alienator88/Pearcleaner/discussions/137")!)
-                        } label: {
-                            Text("View")
-                        }
-                        .controlSize(.small)
-                        .buttonStyle(.plain)
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).accent)
-                        .padding(.vertical, 8)
-                        .padding(.horizontal, 14)
-                        .controlGroup(Capsule(style: .continuous), level: .primary)
-
-                    }
-
-                })
-
-                SettingsControlButtonGroup(isResetting: $isResetting, resetAction: {
-                    resetUserDefaults()
-                }, exportAction: {
-                    exportUserDefaults()
-                }, importAction: {
-                    importUserDefaults()
-                })
-
+                Button {
+                    showLicenses = true
+                } label: {
+                    Label(SettingsItem.licenses.title, systemImage: "doc.text")
+                }
+                .settingsAnchor(.licenses)
             }
 
+            SettingsSection {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Label("Translation", systemImage: "globe")
+                        Spacer()
+                        Link("View", destination: URL(string: "https://github.com/alienator88/Pearcleaner/discussions/137")!)
+                            .accessibilityLabel("View project contributors")
+                    }
+                    Text(verbatim: translators)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .settingsAnchor(.translations)
+            }
+
+            SettingsSection(SettingsItem.preferences.title) {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Button("Import", action: importUserDefaults)
+                        Button("Export", action: exportUserDefaults)
+                        Spacer()
+                        if isResetting { ProgressView().controlSize(.small) }
+                        Button("Reset Settings", role: .destructive, action: resetUserDefaults)
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(isResetting)
+                    Text("Backups omit folders, exclusions, services, and scheduled tasks.")
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .settingsAnchor(.preferences)
+            }
+        }
+        .sheet(isPresented: $showLicenses) { LicenseSheet() }
+        .alert(notice?.title ?? Text(verbatim: ""), isPresented: Binding(
+            get: { notice != nil }, set: { if !$0 { notice = nil } }
+        ), presenting: notice) { notice in
+            if case .review(let preview) = notice {
+                Button("Import") {
+                    for (key, value) in preview.values {
+                        UserDefaults.standard.set(value, forKey: key)
+                    }
+                }
+                Button("Cancel", role: .cancel) {}
+            } else {
+                Button("Okay") {}
+            }
+        } message: { notice in
+            switch notice {
+            case .review(let preview):
+                Text("Matching preferences will be replaced. \(preview.values.count) of \(preview.entryCount) entries are supported.")
+            case .failure(_, let message):
+                Text(message)
+            }
         }
     }
 
@@ -137,31 +140,39 @@ struct AboutSettingsTab: View {
     }
 
     private func exportUserDefaults() {
-        let defaults = UserDefaults.standard.dictionaryRepresentation()
-        let settingsOnly = defaults.filter { $0.key.hasPrefix("settings.") }
-        guard let jsonData = try? JSONSerialization.data(withJSONObject: settingsOnly, options: [.prettyPrinted]) else { return }
-
-        let savePanel = NSSavePanel()
-        savePanel.directoryURL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
-        savePanel.allowedContentTypes = [.json]
-        savePanel.nameFieldStringValue = "PearcleanerSettings.json"
-        savePanel.begin { response in
-            guard response == .OK, let url = savePanel.url else { return }
-            try? jsonData.write(to: url)
+        guard let window = NSApp.keyWindow, window.attachedSheet == nil else { return }
+        do {
+            let data = try Self.backup.export(UserDefaults.standard.dictionaryRepresentation())
+            let savePanel = NSSavePanel()
+            savePanel.directoryURL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+            savePanel.allowedContentTypes = [.json]
+            savePanel.nameFieldStringValue = "PearReview-Settings.json"
+            savePanel.beginSheetModal(for: window) { response in
+                guard response == .OK, let url = savePanel.url else { return }
+                do {
+                    try data.write(to: url, options: .atomic)
+                } catch {
+                    notice = .failure(title: Text("Export failed"), message: error.localizedDescription)
+                }
+            }
+        } catch {
+            notice = .failure(title: Text("Export failed"), message: error.localizedDescription)
         }
     }
 
     private func importUserDefaults() {
+        guard let window = NSApp.keyWindow, window.attachedSheet == nil else { return }
         let openPanel = NSOpenPanel()
         openPanel.directoryURL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
         openPanel.allowedContentTypes = [.json]
-        openPanel.begin { response in
-            guard response == .OK, let url = openPanel.url,
-                  let data = try? Data(contentsOf: url),
-                  let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
-
-            for (key, value) in dict {
-                UserDefaults.standard.setValue(value, forKey: key)
+        openPanel.beginSheetModal(for: window) { response in
+            guard response == .OK, let url = openPanel.url else { return }
+            do {
+                let data = try SettingsBackup.readFile(url)
+                let preview = try Self.backup.preview(data, current: UserDefaults.standard.dictionaryRepresentation())
+                notice = .review(preview)
+            } catch {
+                notice = .failure(title: Text("Import failed"), message: error.localizedDescription)
             }
         }
     }

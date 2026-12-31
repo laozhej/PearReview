@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
+<!-- Modified for the personal Pear Review build on 2026-11-17. -->
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
@@ -10,7 +11,7 @@
 			<key>CFBundleTypeRole</key>
 			<string>Viewer</string>
 			<key>LSHandlerRank</key>
-			<string>Default</string>
+			<string>Alternate</string>
 			<key>LSItemContentTypes</key>
 			<array>
 				<string>com.apple.application-bundle</string>
@@ -25,10 +26,10 @@
 			<key>CFBundleTypeRole</key>
 			<string>Editor</string>
 			<key>CFBundleURLName</key>
-			<string>com.alienator88.Pearcleaner</string>
+			<string>local.tools.PearReview</string>
 			<key>CFBundleURLSchemes</key>
 			<array>
-				<string>pear</string>
+				<string>pear-review</string>
 			</array>
 		</dict>
 	</array>
@@ -38,7 +39,7 @@
 			<key>NSMenuItem</key>
 			<dict>
 				<key>default</key>
-				<string>Uninstall with Pearcleaner</string>
+				<string>Open in Pear Review</string>
 			</dict>
 			<key>NSMessage</key>
 			<string>handleServiceRequest</string>

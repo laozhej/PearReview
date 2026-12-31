@@ -1,3 +1,4 @@
+// Modified for the personal Pear Review build on 2026-12-15.
 //
 //  UndoManager.swift
 //  Pearcleaner
@@ -16,50 +17,82 @@ class FileManagerUndo {
     // Private initializer to enforce singleton pattern
     private init() {}
 
-    // NSUndoManager instance to handle undo/redo actions
-    let undoManager = UndoManager()
-
     // MARK: - Path Validation
     /// Validates that a path is safe to delete (not a critical system path or app folder)
     private func validatePath(_ path: String) -> Bool {
-        // Normalize path
-        let normalizedPath = URL(fileURLWithPath: path).standardizedFileURL.path
-
-        // Block empty paths
-        guard !normalizedPath.trimmingCharacters(in: .whitespaces).isEmpty else {
-            printOS("⚠️ Blocked deletion: Empty path")
+        let url = URL(fileURLWithPath: path).standardizedFileURL
+        let normalized = ScanPath.key(url.path).lowercased()
+        let protected = FolderSettingsManager.shared.folderPaths
+        guard path.hasPrefix("/"), FileReviewSelection.canSelect(url),
+              !protected.contains(where: { ScanPath.isUnder(ScanPath.key($0).lowercased(), normalized) }) else {
+            printOS("Blocked move of a protected path: \(path)")
             return false
         }
-
-        // Combine critical system paths + user app folder paths into single set
-        let criticalSystemPaths = [
-            "/",
-            "/Applications",
-            "/Library",
-            "/System",
-            "/usr",
-            "/bin",
-            "/sbin",
-            "/etc",
-            "/var",
-            "/private",
-            "/opt",
-            NSHomeDirectory()
-        ]
-
-        let userAppPaths = FolderSettingsManager.shared.folderPaths
-        let blockedPaths = Set(criticalSystemPaths + userAppPaths)
-
-        // Block if path exactly matches any blocked path
-        if blockedPaths.contains(normalizedPath) {
-            printOS("⚠️ Blocked deletion: Protected path '\(normalizedPath)'")
-            return false
-        }
-
         return true
     }
 
-    func deleteFiles(at urls: [URL], isCLI: Bool = false, bundleName: String? = nil) -> Bool {
+    /// The Files view owns an immutable selection. Keep authorization and
+    /// file I/O off the main actor, and register only confirmed moves for undo.
+    @MainActor
+    func moveReviewedFiles(_ paths: Set<URL>, reviewed: [URL: FileReviewIdentity], appName: String,
+                           stillReviewing: () -> Bool) async -> Set<URL> {
+        guard paths.allSatisfy({ validatePath($0.path) }) else { return [] }
+        let trash = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".Trash", isDirectory: true)
+        let batch = await Task.detached(priority: .userInitiated) {
+            ReviewedTrashBatch(targets: paths, reviewed: reviewed, appName: appName, trash: trash)
+        }.value
+        guard let batch, stillReviewing() else { return [] }
+
+        do {
+            let result = try await runSUCommand(batch.command, errorContext: "Move to Trash failed")
+            let moved = batch.confirmed(in: result.output)
+            guard !moved.isEmpty else { return [] }
+            registerRemoval(filePairs: moved, folderName: appName, bundleFolderPath: batch.folder.path)
+            playTrashSound()
+            return Set(moved.map(\.originalURL))
+        } catch {
+            printOS("Move to Trash failed: \(error.localizedDescription)")
+            return []
+        }
+    }
+
+    @MainActor
+    private func registerRemoval(filePairs: [ReviewedTrashBatch.Pair], folderName: String, bundleFolderPath: String) {
+        UndoHistoryManager.shared.addRecord(
+            appName: folderName, bundleFolderPath: bundleFolderPath,
+            filePairs: filePairs.map { ($0.originalURL.path, $0.trashURL.path) }
+        )
+    }
+
+    /// A synchronous command can exit before an enqueued history update
+    /// runs. Persist just the confirmed moves before reporting its status.
+    func moveReviewedFromCLI(_ paths: Set<URL>, reviewed: [URL: FileReviewIdentity], appName: String) -> Bool {
+        let trash = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".Trash", isDirectory: true)
+        guard paths.allSatisfy({ validatePath($0.path) }),
+              let batch = ReviewedTrashBatch(targets: paths, reviewed: reviewed, appName: appName, trash: trash)
+        else {
+            FileHandle.standardError.write(Data("Files changed or are protected. Run the scan again.\n".utf8))
+            return false
+        }
+        let result = executeFileCommands(batch.command, hasProtectedFiles: paths.contains { $0.isProtected })
+        let moved = batch.confirmed(in: result.output)
+        guard !moved.isEmpty else { return false }
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                registerRemoval(filePairs: moved, folderName: appName, bundleFolderPath: batch.folder.path)
+            }
+        } else {
+            DispatchQueue.main.sync {
+                self.registerRemoval(filePairs: moved, folderName: appName, bundleFolderPath: batch.folder.path)
+            }
+        }
+        if moved.count != paths.count {
+            FileHandle.standardError.write(Data("Moved \(moved.count) of \(paths.count) items to Trash.\n".utf8))
+        }
+        return moved.count == paths.count
+    }
+
+    func deleteFiles(at urls: [URL], bundleName: String? = nil) -> Bool {
         // Filter out invalid/dangerous paths before deletion
         let validURLs = urls.filter { validatePath($0.path) }
 
@@ -74,8 +107,6 @@ class FileManagerUndo {
             printOS("⚠️ Filtered out \(urls.count - validURLs.count) dangerous path(s)")
         }
         let trashPath = (NSHomeDirectory() as NSString).appendingPathComponent(".Trash")
-        let dispatchSemaphore = DispatchSemaphore(value: 0)  // Semaphore to make it synchronous
-        var finalStatus = false  // Store the final success/failure status
 
         var tempFilePairs: [(trashURL: URL, originalURL: URL)] = []
         var seenFileNames: [String: Int] = [:]
@@ -101,12 +132,12 @@ class FileManagerUndo {
             }
         }
 
-        let bundleFolderName = "\(folderName)_\(timestamp)"
+        let bundleFolderName = "\(folderName.replacingOccurrences(of: "/", with: "-"))_\(timestamp)"
         let bundleFolderPath = (trashPath as NSString).appendingPathComponent(bundleFolderName)
         let bundleFolderURL = URL(fileURLWithPath: bundleFolderPath)
 
         // Create the bundle folder first
-        let createFolderCommand = "/bin/mkdir -p \"\(bundleFolderPath)\""
+        let createFolderCommand = "/bin/mkdir -p \(ReviewedTrashBatch.quote(bundleFolderPath))"
 
         let mvCommands = validURLs.map { file -> String in
             let baseName = file.lastPathComponent
@@ -126,8 +157,8 @@ class FileManagerUndo {
             let destinationURL = bundleFolderURL.appendingPathComponent(finalName)
             tempFilePairs.append((trashURL: destinationURL, originalURL: file))
 
-            let source = "\"\(file.path)\""
-            let destination = "\"\(destinationURL.path)\""
+            let source = ReviewedTrashBatch.quote(file.path)
+            let destination = ReviewedTrashBatch.quote(destinationURL.path)
             return "/bin/mv \(source) \(destination)"
         }.joined(separator: " ; ")
 
@@ -135,151 +166,63 @@ class FileManagerUndo {
         let finalCommands = "\(createFolderCommand) ; \(mvCommands)"
         let filePairs = tempFilePairs
 
-        if executeFileCommands(finalCommands, isCLI: isCLI, hasProtectedFiles: hasProtectedFiles) {
-            undoManager.registerUndo(withTarget: self) { target in
-                let result = target.restoreFiles(filePairs: filePairs)
-                if !result {
-                    printOS("Trash Error: Could not restore files.")
-                }
-            }
-            undoManager.setActionName("Delete File")
-
-            // Record in persistent history
+        if executeFileCommands(finalCommands, hasProtectedFiles: hasProtectedFiles).success {
             Task { @MainActor in
-                UndoHistoryManager.shared.addRecord(
-                    appName: folderName,
-                    bundleFolderPath: bundleFolderPath,
-                    filePairs: filePairs.map { ($0.originalURL.path, $0.trashURL.path) }
-                )
+                self.registerRemoval(filePairs: filePairs, folderName: folderName, bundleFolderPath: bundleFolderPath)
             }
 
             // Play trash sound after successful deletion
-            if !isCLI {
-                playTrashSound()
-            }
+            playTrashSound()
 
-            finalStatus = true
-        } else {
-            //            printOS("Trash Error: \(isCLI ? "Could not run commands directly with sudo." : "Could not perform privileged commands.")")
-            updateOnMain {
-                AppState.shared.trashError = true
-            }
-            finalStatus = false
+            return true
         }
-
-        dispatchSemaphore.signal()
-
-        dispatchSemaphore.wait()
-        return finalStatus
+        updateOnMain { AppState.shared.trashError = true }
+        return false
     }
 
-    func restoreFiles(filePairs: [(trashURL: URL, originalURL: URL)], isCLI: Bool = false) -> Bool {
-        let dispatchSemaphore = DispatchSemaphore(value: 0)
-        var finalStatus = true
-
-        let hasProtectedFiles = filePairs.contains {
-            $0.originalURL.deletingLastPathComponent().isProtected
-        }
-
-        let commands = filePairs.map {
-            let source = "\"\($0.trashURL.path)\""
-            let destination = "\"\($0.originalURL.path)\""
-            return "/bin/mv \(source) \(destination)"
-        }.joined(separator: " ; ")
-
-        // Determine the bundle folder to clean up after restore
-        var bundleFolderToRemove: String? = nil
-        if let firstFilePair = filePairs.first {
-            let bundleFolder = firstFilePair.trashURL.deletingLastPathComponent()
-            // Only remove if it looks like our generated bundle folder (contains underscore for timestamp)
-            if bundleFolder.lastPathComponent.contains("_") {
-                bundleFolderToRemove = bundleFolder.path
-            }
-        }
-
-        // Add bundle folder cleanup command if we have one to remove
-        let finalCommands = if let bundleFolder = bundleFolderToRemove {
-            "\(commands) ; /bin/rmdir \"\(bundleFolder)\""
-        } else {
-            commands
-        }
-
-        if executeFileCommands(finalCommands, isCLI: isCLI, hasProtectedFiles: hasProtectedFiles, isRestore: true) {
-            // Remove from persistent history after successful restore
-            if let bundleFolder = bundleFolderToRemove {
-                Task { @MainActor in
-                    UndoHistoryManager.shared.removeRecord(bundleFolderPath: bundleFolder)
-                }
-            }
-
-            finalStatus = true
-        } else {
-            //            printOS("Trash Error: \(isCLI ? "Failed to run restore CLI commands" : "Failed to run restore privileged commands")")
-            updateOnMain {
-                AppState.shared.trashError = true
-            }
-            finalStatus = false
-        }
-
-        dispatchSemaphore.signal()
-        dispatchSemaphore.wait()
-        return finalStatus
-    }
-
-    // Helper function to perform shell commands based on available privileges
-    private func executeFileCommands(_ commands: String, isCLI: Bool, hasProtectedFiles: Bool, isRestore: Bool = false) -> Bool {
+    // Synchronous callers outside the app review and restore flows.
+    private func executeFileCommands(_ commands: String, hasProtectedFiles: Bool) -> (success: Bool, output: String) {
         let semaphore = DispatchSemaphore(value: 0)
-        var status = false
+        var outcome = (success: false, output: "")
 
         // Try privileged wrapper (helper tool or Authorization Services)
         Task {
-            let result = try! await runSUCommand(
-                commands,
-                errorContext: isRestore ? "Undo restore operation failed" : "Undo delete operation failed",
-                throwOnFailure: false
-            )
-            status = result.0
-
-            if !status {
-                printOS(isRestore ? "Restore Error: \(result.1)" : "Trash Error: \(result.1)")
-                updateOnMain {
-                    AppState.shared.trashError = true
-                }
-
-                // Fallback to direct shell if appropriate
-                if isCLI || !hasProtectedFiles {
-                    let shellResult = runDirectShellCommand(command: commands)
-                    status = shellResult.0
-                    if !status {
-                        printOS(isRestore ? "Restore Error: \(shellResult.1)" : "Trash Error: \(shellResult.1)")
-                        updateOnMain {
-                            AppState.shared.trashError = true
-                        }
+            defer { semaphore.signal() }
+            do {
+                let result = try await runSUCommand(
+                    commands,
+                    errorContext: "Move to Trash failed"
+                )
+                outcome = result
+                if !result.success {
+                    printOS("Trash Error: \(result.output)")
+                    if !hasProtectedFiles && result.output.isEmpty {
+                        outcome = runDirectShellCommand(command: commands)
                     }
                 }
+            } catch {
+                printOS("File operation failed: \(error.localizedDescription)")
             }
-
-            semaphore.signal()
         }
         semaphore.wait()
 
-        return status
+        return outcome
     }
 
     // Helper to run direct non-privileged shell commands
     private func runDirectShellCommand(command: String) -> (Bool, String) {
         let task = Process()
-        task.launchPath = "/bin/sh"
+        task.executableURL = URL(fileURLWithPath: "/bin/sh")
         task.arguments = ["-c", command]
 
         let pipe = Pipe()
         task.standardOutput = pipe
         task.standardError = pipe
 
-        task.launch()
-        task.waitUntilExit()
-
+        do { try task.run() }
+        catch { return (false, error.localizedDescription) }
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        task.waitUntilExit()
         let output = String(data: data, encoding: .utf8) ?? ""
 
         if output.lowercased().contains("permission denied") {

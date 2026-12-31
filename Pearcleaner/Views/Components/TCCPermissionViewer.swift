@@ -1,3 +1,4 @@
+// Modified for the personal Pear Review build: macOS 27 compatibility.
 //
 //  TCCPermissionViewer.swift
 //  Pearcleaner
@@ -24,8 +25,20 @@ struct TCCPermissionViewer: View {
             onClose: onClose,
             content: {
                 // Content area - no tabs
-                if isLoading {
+                if #available(macOS 27.0, *) {
+                    VStack(spacing: 16) {
+                        Text("macOS 27 manages app permissions in System Settings.")
+                        Button("Open Privacy Settings") {
+                            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security") {
+                                NSWorkspace.shared.open(url)
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if isLoading {
                     loadingView
+                } else if let error = result.userError ?? result.systemError {
+                    emptyStateView(message: error)
                 } else if !result.hasAnyPermissions {
                     emptyStateView(message: "No permissions found")
                 } else {
@@ -34,11 +47,13 @@ struct TCCPermissionViewer: View {
             },
             actionButtons: {
                 HStack(spacing: 12) {
-                    Button("Refresh") {
+                    if #unavailable(macOS 27.0) {
+                      Button("Refresh") {
                         loadPermissions()
                     }
                     .buttonStyle(.bordered)
                     .disabled(isLoading)
+                    }
 
                     Button("Close") {
                         onClose()
@@ -48,7 +63,7 @@ struct TCCPermissionViewer: View {
             }
         )
         .onAppear {
-            loadPermissions()
+            if #unavailable(macOS 27.0) { loadPermissions() }
         }
     }
 

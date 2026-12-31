@@ -1,0 +1,103 @@
+Pear Review is an independent source-available derivative of Pearcleaner.
+
+Original project: https://github.com/alienator88/Pearcleaner
+Original author: Alin Lupascu (alienator88), with contributors.
+Upstream base: 7724df7111bff82ae243301cf701992ef05ecf19 (2026-06-22).
+
+Personal modifications made on 2026-11-17 separate app and service identities,
+preferences, Keychain service, CLI, deep links, undo history, and temporary files;
+disable the original self-update and issue-submission flows; and prepare local
+build settings. Original source credits are retained.
+
+This derivative is subject to Apache License 2.0 with the Commons Clause
+condition in LICENSE.md, including the restriction on selling the software.
+It is not an official release by the original author.
+
+Further personal modifications add macOS 27 permission compatibility, direct
+bundle discovery, deferred metadata loading, per-app architecture detection,
+bounded directory scanning and explicit incomplete-scan reporting.
+
+Personal changes on 2026-12-29 include native macOS 27 split views and inspectors,
+keyboard and accessibility improvements, disk reporting, batched list refresh,
+local Homebrew catalog compatibility and on-demand helper diagnostics.
+
+Build 123 adds window history, native toolbar and search controls, searchable
+settings, adaptive utility tables, scoped package reviews and checks for
+hidden selections and changed files. The personal build also updates the
+Chinese translations and the local compatibility tests.
+
+Build 124 on 2026-12-30 adds a shared XCTest target, independent sidebar
+restoration, native text undo, keyboard navigation, multilingual settings
+search and adaptive sizing for utility tables, warnings and the console.
+
+Build 125 refreshes keyboard navigation when a macOS 27 sidebar switches
+to the app grid and adds regression checks for focus across windows.
+
+Build 126 handles full-width, nonbreaking and repeated spaces in the
+Applications and Updater sidebars and tests search scores and ordering.
+
+Build 127 shows scan issue counts and keeps privacy settings available
+while reviewing long lists. It includes tests and Chinese translations.
+
+Build 128 on 2026-12-31 moves file-result sorting off the main thread,
+adds read-only JSON reports to the window and CLI, guards folded selections,
+skips display and update lookups in app listings and bundles attribution
+and license texts for offline reading. Orphan scans with unavailable
+running-app or registration information withhold candidates. Local app
+builds keep code coverage in tests only.
+
+Build 129 on 2026-12-31 prepares filename matching rules outside directory
+loops, uses a serial queue for Spotlight notification handling, groups
+container metadata access failures, and exports timestamps and optional
+logical sizes. A single retry covers interrupted container metadata reads
+within the current scan budget. Local regression and comparison scripts
+exercise these changes.
+
+Build 130 prepares an unofficial source release with an independent name,
+icon and service identifiers. The privileged daemon, password bridge,
+private framework headers and in-app Store installation code are removed.
+Installer review reads local records with pkgutil and lsbom. System receipts
+are read only. App links open a review only. Update lookup at launch is
+opt-in. Commands that move items require explicit confirmation. GUI and
+CLI can export count-only summaries. Additional regression tests and
+build checks cover the release changes. Archive exports use private TAR files,
+the Finder extension drops blanket disk-read access, and app-menu removal
+is restricted to the reviewed running bundle. Local Release builds use
+hardened runtime with a main-app library exception for ad hoc signing.
+
+Included software and source acknowledgments
+
+AlinFoundation — Alin Lupascu, MIT
+https://github.com/alienator88/AlinFoundation/tree/f61241c2ea1856ef41cbfc965afe9d756121456f
+Swift Argument Parser 1.6.1 — Apple Inc. and the Swift project authors,
+Apache 2.0 with Runtime Library Exception
+https://github.com/apple/swift-argument-parser/tree/309a47b2b1d9b5e991f36961c983ecec72275be3
+Sparkle 2.8.0 — Sparkle contributors, MIT and bundled notices
+https://github.com/sparkle-project/Sparkle/tree/9a1d2a19d3595fcf8d9c447173f9a1687b3dcadb
+The version comparison code also credits Sparkle.
+
+Historical upstream acknowledgments retained for provenance
+SwiftPrivilegedHelper — Erik Berglund, MIT (former CodesignCheck.swift)
+https://github.com/erikberglund/SwiftPrivilegedHelper/tree/1461f37c783327b9b4d1e02ea201f4305210455b
+mas — Andrew Naylor, Ross Goldberg and mas-cli contributors, MIT
+https://github.com/mas-cli/mas
+The removed AppStoreReset.swift and CommerceKit headers credited mas-cli.
+Copyright © 2018 mas-cli. All rights reserved.
+
+The corresponding license texts are in Licenses/. Earlier upstream headers
+credited Steve Nygard and blacktop/ipsw. These headers are not part of the
+current source tree. These credits do not grant rights to Apple software.
+
+“Commons Clause” License Condition v1.0
+
+The Software is provided to you by the Licensor under the License, as defined below, subject to the following condition.
+
+Without limiting other conditions in the License, the grant of rights under the License will not include, and the License does not grant to you, the right to Sell the Software.
+
+For purposes of the foregoing, “Sell” means practicing any or all of the rights granted to you under the License to provide to third parties, for a fee or other consideration (including without limitation fees for hosting or consulting/ support services related to the Software), a product or service whose value derives, entirely or substantially, from the functionality of the Software. Any license notice or attribution required by the License must also include this Commons Clause License Condition notice.
+
+Software: Pearcleaner
+
+License: Apache 2.0 with Commons Clause
+
+Licensor: alienator88

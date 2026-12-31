@@ -1,3 +1,4 @@
+// Modified for the personal Pear Review build on 2026-12-30.
 //
 //  AppListDetails.swift
 //  Pearcleaner
@@ -5,206 +6,155 @@
 //  Created by Alin Lupascu on 11/10/23.
 //
 
-import AlinFoundation
-import Foundation
 import SwiftUI
 
-struct AppListItems: View {
-    @EnvironmentObject var appState: AppState
-    @Binding var search: String
-    @State private var isHovered = false
-    @Environment(\.colorScheme) var colorScheme
-    @AppStorage("settings.general.glass") private var glass: Bool = true
-    @AppStorage("settings.interface.animationEnabled") private var animationEnabled: Bool = true
-    @AppStorage("settings.interface.minimalist") private var minimalEnabled: Bool = true
-    @AppStorage("settings.interface.multiSelect") private var multiSelect: Bool = false
-    @EnvironmentObject var locations: Locations
-    let itemId = UUID()
-    let appInfo: AppInfo
-    var isSelected: Bool { appState.appInfo.path == appInfo.path }
-    @State private var hoveredItemPath: URL? = nil
-    @Namespace var appItemNamespace
-
-    var body: some View {
-
-        HStack {
-
-            if multiSelect {
-                Button {
-                    let isChecked = self.appState.externalPaths.contains(self.appInfo.path)
-
-                    if !isChecked {
-                        if !self.appState.externalPaths.contains(self.appInfo.path) {
-                            let wasEmpty = self.appState.externalPaths.isEmpty
-                            self.appState.externalPaths.append(self.appInfo.path)
-
-                            if wasEmpty && appState.currentView != .files {
-                                appState.multiMode = true
-                                showAppInFiles(
-                                    appInfo: appInfo, appState: appState,
-                                    locations: locations)
-                            }
-                        }
-                    } else {
-                        self.appState.externalPaths.removeAll { $0 == self.appInfo.path }
-
-                        if self.appState.externalPaths.isEmpty {
-                            appState.multiMode = false
-                        }
-                    }
-                } label: {
-                    EmptyView()
-                }
-                .buttonStyle(CircleCheckboxButtonStyle(isSelected: self.appState.externalPaths.contains(self.appInfo.path)))
-                .padding(.leading)
-            }
-
-            Button(action: {
-                if !isSelected {
-                    showAppInFiles(appInfo: appInfo, appState: appState, locations: locations)
-                } else {
-                    // Closing the same item
-                    updateOnMain {
-                        appState.appInfo = .empty
-                        appState.selectedItems = []
-                        appState.currentView = .empty
-                    }
-                }
-
-            }) {
-                VStack {
-
-                    HStack(alignment: .center) {
-
-                        if let appIcon = appInfo.appIcon {
-                            ZStack {
-                                Image(nsImage: appIcon)
-                                    .resizable()
-                                    .aspectRatio(contentMode: .fit)
-                                    .frame(width: 30)
-                                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                                    .matchedGeometryEffect(
-                                        id: "icon-\(appInfo.path.path)", in: appItemNamespace)
-                            }
-
-                        }
-
-                        if minimalEnabled {
-                            Text(verbatim: appInfo.appName)
-                                .font(.system(size: (isSelected) ? 14 : 12))
-                                .lineLimit(1)
-                                .truncationMode(.tail)
-                        } else {
-                            VStack(alignment: .center, spacing: 2) {
-                                HStack {
-                                    Text(verbatim: appInfo.appName)
-                                        .font(.system(size: (isSelected) ? 14 : 12))
-                                        .lineLimit(1)
-                                        .truncationMode(.tail)
-                                    Spacer()
-                                }
-
-                                HStack(spacing: 5) {
-                                    Text(verbatim: "v\(appInfo.appVersion)")
-                                        .font(.footnote)
-                                        .lineLimit(1)
-                                        .truncationMode(.tail)
-                                        .opacity(0.5)
-                                    Text(verbatim: "•").font(.footnote).opacity(0.5)
-
-                                    Text(
-                                        appInfo.bundleSize == 0
-                                            ? String(localized: "calculating")
-                                            : "\(formatByte(size: appInfo.bundleSize).human)"
-                                    )
-                                    .font(.footnote)
-                                    .lineLimit(1)
-                                    .truncationMode(.tail)
-                                    .opacity(0.5)
-                                    .frame(minWidth: 60, alignment: .leading)
-                                    Spacer()
-                                }
-
-                            }
-                        }
-
-                        if minimalEnabled {
-                            Spacer()
-                        }
-
-                        if minimalEnabled && !isSelected {
-                            Text(
-                                appInfo.bundleSize == 0
-                                    ? ""
-                                    : formatByte(size: appInfo.bundleSize).human
-                            )
-                            .font(.system(size: 10))
-                            .foregroundStyle(
-                                ThemeColors.shared(for: colorScheme).primaryText.opacity(0.5))
-                            .frame(minWidth: 60, alignment: .trailing)
-                        }
-                    }
-
-                }
-                .frame(height: 35)
-                .background(Color.white.opacity(0.000000001))
-                .padding(.trailing)
-                .padding(.vertical, 5)
-            }
-            .contentShape(Rectangle())
-            .buttonStyle(.plain)
-            .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-            .padding(.leading, multiSelect ? 0 : 10)
-            .onHover { hovering in
-                withAnimation(Animation.easeInOut(duration: animationEnabled ? 0.20 : 0)) {
-                    self.isHovered = hovering
-                    self.hoveredItemPath = isHovered ? appInfo.path : nil
-                }
-            }
-
-        }
-        .background {
-            RoundedRectangle(cornerRadius: 8)
-                .fill(
-                    isSelected && !glass ? ThemeColors.shared(for: colorScheme).secondaryBG : .clear
-                )
-        }
-        .overlay {
-            if isHovered || isSelected {
-                HStack {
-                    Spacer()
-                    ZStack {
-                        // Morphing shape that animates between rectangle and square
-                        RoundedRectangle(cornerRadius: isSelected ? 6 : 50)
-                            .fill(
-                                isSelected
-                                    ? ThemeColors.shared(for: colorScheme).accent
-                                    : ThemeColors.shared(for: colorScheme).primaryText.opacity(0.5)
-                            )
-                            .frame(width: isSelected ? 20 : 2, height: isSelected ? 20 : 25)
-
-                        if isSelected {
-                            Image(systemName: "xmark")
-                                .font(.system(size: 10, weight: .medium))
-                                .foregroundStyle(.white)
-                                .opacity(isSelected ? 1 : 0)
-                        }
-                    }
-                    //                    .animation(animationEnabled ? .spring(response: 0.4, dampingFraction: 0.7, blendDuration: 0) : .linear(duration: 0), value: isSelected)
-                    .padding(.trailing, 7)
-                }
-                .allowsHitTesting(false)
-            }
-        }
-        .onAppear {
-            if appInfo.bundleSize == 0 {
-                appState.getBundleSize(for: appInfo) { size in
-                    //                    printOS("Getting size for: \(appInfo.appName)")
-                    //                    appInfo.bundleSize = size
-                }
-            }
-        }
-
+extension AppState {
+    @MainActor func isReviewing(_ app: AppInfo) -> Bool {
+        currentView == .files && appInfo.path == app.path && appInfo.bundleIdentifier == app.bundleIdentifier
     }
 
+    @MainActor func closeAppReview() {
+        guard currentView == .files, !isMovingToTrash else { return }
+        currentView = .empty
+        appInfo = .empty
+        selectedItems = []
+        fileScanIssues = []
+    }
+}
+
+extension AppInfo {
+    var sidebarSize: String {
+        if metadataPending { return "…" }
+        return bundleSize > 0 ? bundleSizeLabel : "—"
+    }
+
+    var sidebarSizeLabel: Text {
+        if metadataPending { return Text("Loading...") }
+        guard bundleSize > 0 else { return Text("Size unavailable") }
+        return Text("Size: \(bundleSizeLabel)")
+    }
+}
+
+struct AppListItems: View {
+    let appInfo: AppInfo
+    @EnvironmentObject private var appState: AppState
+    @Environment(\.sidebarRowSize) private var rowSize
+    private var metadataColor: Color {
+        if appState.isReviewing(appInfo) { return .primary }
+        return ThemeColors.metadataLabel
+    }
+    @AppStorage("settings.interface.minimalist") private var minimal = true
+    @AppStorage("settings.interface.multiSelect") private var multiSelect = false
+
+    private var iconSize: CGFloat {
+        if minimal, #available(macOS 27, *) {
+            switch rowSize {
+            case .small: return 18
+            case .large: return 28
+            default: return 22
+            }
+        }
+        switch rowSize {
+        case .small: return 22
+        case .large: return 36
+        default: return 28
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 7) {
+            if multiSelect { AppQueueToggle(app: appInfo) }
+            Label {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(verbatim: appInfo.appName)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    if !minimal {
+                        HStack(spacing: 6) {
+                            if !appInfo.appVersion.isEmpty {
+                                Text(verbatim: appInfo.appVersion).truncationMode(.middle)
+                            }
+                            size
+                        }
+                        .font(.callout)
+                        .foregroundStyle(metadataColor)
+                        .lineLimit(1)
+                    }
+                }
+            } icon: {
+                AppSidebarIcon(app: appInfo, size: iconSize)
+            }
+            .layoutPriority(1)
+            Spacer(minLength: 0)
+            if minimal {
+                size
+                    .font(.callout)
+                    .foregroundStyle(metadataColor)
+            }
+        }
+        .padding(.vertical, minimal ? 0 : 2)
+        .contentShape(Rectangle())
+        .help(Text(verbatim: "\(appInfo.appName)\n\(appInfo.path.path)"))
+        .onAppear { appState.getBundleSize(for: appInfo) }
+    }
+
+    private var size: some View {
+        Text(verbatim: appInfo.sidebarSize)
+            .monospacedDigit()
+            .fixedSize()
+            .accessibilityLabel(appInfo.sidebarSizeLabel)
+    }
+}
+
+struct AppSidebarIcon: View {
+    let app: AppInfo
+    let size: CGFloat
+
+    var body: some View {
+        Group {
+            if let icon = app.appIcon {
+                Image(nsImage: icon).resizable()
+            } else {
+                Image(systemName: "app.dashed").resizable()
+            }
+        }
+        .scaledToFit()
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
+    }
+}
+
+/// The removal queue is independent of which app the single-selection
+/// sidebar is displaying. Never use List's selection as a deletion target.
+struct AppQueueToggle: View {
+    let app: AppInfo
+    @EnvironmentObject private var appState: AppState
+    @EnvironmentObject private var locations: Locations
+
+    private var queued: Binding<Bool> {
+        Binding {
+            appState.externalPaths.contains(app.path)
+        } set: { selected in
+            guard !appState.isMovingToTrash else { return }
+            if selected {
+                guard !appState.externalPaths.contains(app.path) else { return }
+                let first = appState.externalPaths.isEmpty
+                appState.externalPaths.append(app.path)
+                if first && appState.currentView != .files {
+                    appState.multiMode = true
+                    showAppInFiles(appInfo: app, appState: appState, locations: locations)
+                }
+            } else {
+                appState.externalPaths.removeAll { $0 == app.path }
+                if appState.externalPaths.isEmpty { appState.multiMode = false }
+            }
+        }
+    }
+
+    var body: some View {
+        Toggle(isOn: queued) { Text(verbatim: app.appName) }
+            .labelsHidden()
+            .toggleStyle(.checkbox)
+            .accessibilityLabel(Text("Select \(app.appName) for removal"))
+    }
 }

@@ -1,4 +1,5 @@
 //
+//  Modified for the personal build on 2026-11-26.
 //  Locations.swift
 //  Pearcleaner
 //
@@ -19,34 +20,9 @@ class Locations: ObservableObject {
         var subcategories: [String: [String]]
     }
 
-    // Standard macOS Library subdirectories
-    // Used to determine if depth=2 matches should add parent directory (vendor folders)
-    // or the matched item itself (standard system folders)
-    static let standardLibrarySubdirectories: Set<String> = [
-        "Application Scripts",
-        "Application Support",
-        "Caches",
-        "Containers",
-        "Group Containers",
-        "HTTPStorages",
-        "Internet Plug-Ins",
-        "LaunchAgents",
-        "LaunchDaemons",
-        "Logs",
-        "Preferences",
-        "PreferencePanes",
-        "PrivilegedHelperTools",
-        "Saved Application State",
-        "Services",
-        "WebKit",
-        "Extensions",
-        "Frameworks"
-    ]
-
     let cacheDir: String
     let tempDir: String
 
-    var apps: Category
     var reverse: Category
     var plugins: PluginCategory
 
@@ -54,81 +30,6 @@ class Locations: ObservableObject {
         let (cacheDir, tempDir) = darwinCT()
         self.cacheDir = cacheDir
         self.tempDir = tempDir
-
-        self.apps = Category(name: "Apps", paths: [
-            "\(home)",
-            "\(home)/.config",
-            "\(home)/Documents",
-            "\(home)/Desktop", // for steam game shortcuts
-            "\(home)/Applications",
-            "\(home)/Library",
-            "\(home)/Library/Application Scripts",
-            "\(home)/Library/Application Support",
-            "\(home)/Library/Application Support/CrashReporter",
-            "\(home)/Library/Application Support/Steam/steamapps",
-            "\(home)/Library/Application Support/Steam/steamapps/common",
-            "\(home)/Library/Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments",
-            "\(home)/Library/Containers",
-            "\(home)/Library/Caches",
-            "\(home)/Library/Caches/com.apple.helpd/Generated",
-            "\(home)/Library/Caches/com.crashlytics",
-            "\(home)/Library/Caches/com.google.SoftwareUpdate",
-            "\(home)/Library/Caches/com.google.Keystone",
-            "\(home)/Library/Caches/org.sparkle-project.Sparkle",
-            "\(home)/Library/Caches/com.segment.analytics",
-            "\(home)/Library/Caches/SentryCrash",
-            "\(home)/Library/Caches/Rollbar",
-            "\(home)/Library/Caches/Amplitude",
-            "\(home)/Library/Caches/Realm",
-            "\(home)/Library/Caches/Parse",
-            "\(home)/Library/Group Containers",
-            "\(home)/Library/HTTPStorages",
-            "\(home)/Library/Internet Plug-Ins",
-            "\(home)/Library/LaunchAgents",
-            "\(home)/Library/Logs",
-            "\(home)/Library/Logs/DiagnosticReports",
-            "\(home)/Library/Preferences",
-            "\(home)/Library/PreferencePanes",
-            "\(home)/Library/Preferences/ByHost",
-            "\(home)/Library/Saved Application State",
-            "\(home)/Library/Services",
-            "\(home)/Library/WebKit",
-            "/Applications",
-            "/Users/Shared",
-            "/Users/Library",
-            "/Users/Shared/Library/Application Support",
-            "/Library",
-            "/Library/Application Support",
-            "/Library/Application Support/CrashReporter",
-            "/Library/Caches",
-            "/Library/Extensions",
-            "/Library/Internet Plug-Ins",
-            "/Library/LaunchAgents",
-            "/Library/LaunchDaemons",
-            "/Library/Logs",
-            "/Library/Logs/DiagnosticReports",
-            "/Library/Preferences",
-            "/Library/PrivilegedHelperTools",
-            "/private/var/db/receipts",
-            "/private/tmp",
-            "/usr/local/bin",
-            "/usr/local/etc",
-            "/usr/local/opt",
-            "/usr/local/sbin",
-            "/usr/local/share",
-            "/usr/local/var",
-            cacheDir,
-            tempDir
-        ])
-
-        // Append Application Support subfolders for deeper search
-        let subfolders = listAppSupportDirectories()
-        for folder in subfolders {
-            self.apps.paths.append("\(home)/Library/Application Support/\(folder)")
-        }
-
-
-
 
         self.reverse = Category(name: "Reverse", paths: [
             "\(home)/Library/Application Scripts",

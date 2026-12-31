@@ -1,3 +1,4 @@
+// Modified for the personal Pear Review build on 2026-12-29.
 //
 //  HomebrewController.swift
 //  Pearcleaner
@@ -38,50 +39,6 @@ enum HomebrewError: Error, LocalizedError {
             return "Cannot install \(package) because of conflicts with: \(conflicts)"
         }
     }
-}
-
-// MARK: - OS Version Helpers
-
-private func getCurrentOSCodename() -> String {
-    // TEMPORARY: Fake Sequoia for testing
-//    return "sequoia"
-
-    //MARK: THIS WILL NEED TO BE UDPATED WITH EACH NEW OS RELEASE
-    let version = ProcessInfo.processInfo.operatingSystemVersion
-    switch version.majorVersion {
-    case 13: return "ventura"
-    case 14: return "sonoma"
-    case 15: return "sequoia"
-    case 26...: return "tahoe"
-    default: return "ventura" // fallback for unsupported versions
-    }
-}
-
-private func extractVersionFromVariations(
-    json: [String: Any],
-    baseVersion: String?,
-    osCodename: String,
-    isArm: Bool
-) -> String? {
-    guard let variations = json["variations"] as? [String: Any] else {
-        return baseVersion // No variations, use base
-    }
-
-    // Try arm64-specific first (e.g., "arm64_sequoia")
-    if isArm,
-       let armVariation = variations["arm64_\(osCodename)"] as? [String: Any],
-       let version = armVariation["version"] as? String {
-        return version
-    }
-
-    // Try OS-specific (e.g., "sequoia")
-    if let osVariation = variations[osCodename] as? [String: Any],
-       let version = osVariation["version"] as? String {
-        return version
-    }
-
-    // Fallback to base version
-    return baseVersion
 }
 
 // MARK: - Error Parsing Helpers
@@ -130,44 +87,6 @@ func parseFormulaConflict(from error: String, package: String) -> HomebrewError?
     // Extract conflicts - usually in the error message after "installed."
     // Simplified: just return the full conflict message
     return .formulaConflict(package: package, conflicts: "other installed formulae")
-}
-
-extension String {
-    /// Strip all Homebrew revision suffixes and metadata from version string
-    /// Used for both directory scan and API comparison to ensure consistent version matching
-    /// Handles all common patterns: underscores, hyphens, commas, plus signs
-    ///
-    /// Keeps only alphanumeric characters and periods - strips from first suffix marker onward
-    /// Then trims trailing non-alphanumeric characters (periods, etc.)
-    ///
-    /// Valid characters: digits (0-9), letters (a-z, A-Z), periods (.)
-    /// Suffix markers: anything else (comma, plus, underscore, hyphen, etc.)
-    ///
-    /// Examples:
-    ///   - "0.14.1,fc796f5b" → "0.14.1"
-    ///   - "4.1.0+8404-main" → "4.1.0"
-    ///   - "2.14.1_1" → "2.14.1"
-    ///   - "8.27.2-4" → "8.27.2"
-    ///   - "141.0.7390.122-1.1" → "141.0.7390.122"
-    ///   - "1.0b5" → "1.0b5" (letters preserved)
-    ///   - "1.2.3a" → "1.2.3a" (pre-release preserved)
-    ///   - "v1.2.3" → "v1.2.3" (prefix preserved)
-    ///   - "1.2." → "1.2" (trailing period removed)
-    func stripBrewRevisionSuffix() -> String {
-        var result = self
-
-        // Find first character that's not alphanumeric or period (suffix marker)
-        if let firstSuffixIndex = result.firstIndex(where: { !$0.isLetter && !$0.isNumber && $0 != "." }) {
-            result = String(result[..<firstSuffixIndex])
-        }
-
-        // Trim any trailing periods or other non-alphanumeric characters
-        while let last = result.last, !last.isLetter && !last.isNumber {
-            result.removeLast()
-        }
-
-        return result
-    }
 }
 
 /// Homebrew-style package version combining version + revision
@@ -229,13 +148,14 @@ struct PkgVersion: Comparable {
 class HomebrewController: ObservableObject {
     static let shared = HomebrewController()
     private let brewPath: String
+    private let catalog = HomebrewCatalog(isArm: isOSArm())
     let brewPrefix: String  // Public for use in HomebrewUpdateChecker placeholder paths
     private let logger = UpdaterDebugLogger.shared
 
     // Track running operations for cancellation
     // Must be accessed/modified on main thread for SwiftUI observation
     @MainActor @Published var isOperationRunning: Bool = false
-    @MainActor private var runningProcess: Process?
+    @MainActor private var runningProcesses: [Process] = []
 
     // Console enabled flag (keep for backward compatibility)
     @MainActor @Published var consoleEnabled: Bool = false
@@ -265,66 +185,33 @@ class HomebrewController: ObservableObject {
 
     // MARK: - Shell Command Execution
 
-    /// Checks if command output indicates authentication failure
-    private func isAuthenticationFailure(_ output: String) -> Bool {
-        let indicators = [
-            "Sorry, try again",
-            "incorrect password",
-            "Authentication failure",
-            "sudo: 3 incorrect password attempts",
-            "sudo: no password was provided",
-            "sudo: a password is required"
-        ]
-        return indicators.contains { output.lowercased().contains($0.lowercased()) }
-    }
-
-    /// Runs brew command with auto-retry on authentication failure
-    func runBrewCommandWithRetry(_ arguments: [String], maxRetries: Int = 2) async throws -> (output: String, error: String) {
-        var attemptCount = 0
-
-        while attemptCount < maxRetries {
-            let (output, error) = try await runBrewCommand(arguments)
-
-            // Check for authentication failure
-            let combinedOutput = output + error
-            if isAuthenticationFailure(combinedOutput) {
-                printOS("🔐 Authentication failed, invalidating cache and retrying (attempt \(attemptCount + 1)/\(maxRetries))")
-                KeychainPasswordManager.shared.invalidateCache()
-                attemptCount += 1
-
-                if attemptCount < maxRetries {
-                    continue  // Retry with fresh password
-                } else {
-                    // Max retries reached, return the failed output
-                    printOS("❌ Authentication failed after \(maxRetries) attempts")
-                    return (output, error)
-                }
-            }
-
-            // Success or non-auth error
-            return (output, error)
-        }
-
-        // This shouldn't be reached, but return empty as fallback
-        return ("", "Max retries reached")
-    }
 
     func runBrewCommand(_ arguments: [String]) async throws -> (output: String, error: String) {
-        // Mark operation as running - explicitly trigger SwiftUI update
-        await MainActor.run {
-            objectWillChange.send()
-            isOperationRunning = true
-            runningProcess = nil  // Clear any stale process reference
-        }
+        let result = try await runBrewProcess(arguments)
+        return (result.output, result.error)
+    }
 
+    func uninstallReviewedCask(_ cask: ReviewedCask) async throws {
+        // A replacement at the original path did not belong to the review.
+        var current = stat()
+        guard lstat(cask.bundle.path, &current) != 0, errno == ENOENT else {
+            throw HomebrewError.commandFailed("Cannot verify the original bundle was moved.")
+        }
+        let result = try await runBrewProcess(cask.arguments, environment: cask.environment)
+        guard result.status == 0 else {
+            let details = result.error.isEmpty ? result.output : result.error
+            throw HomebrewError.commandFailed(details.isEmpty ? "Homebrew exited with status \(result.status)" : details)
+        }
+        invalidateCaskLookupCache()
+    }
+
+    private func runBrewProcess(_ arguments: [String], environment overrides: [String: String] = [:]) async throws -> BrewProcessOutput {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: brewPath)
         process.arguments = arguments
-
-        // Set up environment with SUDO_ASKPASS for password prompts during install/update
         var environment = ProcessInfo.processInfo.userEnvironment
-        let askpassPath = "\(Bundle.main.bundlePath)/Contents/Resources/askpass.sh"
-        environment["SUDO_ASKPASS"] = askpassPath
+        environment.removeValue(forKey: "SUDO_ASKPASS")
+        environment.merge(overrides) { _, new in new }
         process.environment = environment
 
         let outputPipe = Pipe()
@@ -332,62 +219,29 @@ class HomebrewController: ObservableObject {
         process.standardOutput = outputPipe
         process.standardError = errorPipe
 
-        // Store process reference for cancellation
-        await MainActor.run { runningProcess = process }
-
+        // A failed launch must not leave the UI busy. Finishing an older
+        // command must not clear the cancellation target of a newer one.
         try process.run()
-
-        // Read pipes on background thread with console streaming
-        let (outputData, errorData) = await withCheckedContinuation { continuation in
-            Task.detached {
-                var outputData = Data()
-                var errorData = Data()
-
-                let outputHandle = outputPipe.fileHandleForReading
-                let errorHandle = errorPipe.fileHandleForReading
-
-                // Read output with streaming to console
-                while true {
-                    let chunk = outputHandle.availableData
-                    if chunk.isEmpty { break }
-                    outputData.append(chunk)
-
-                    // Stream to console if enabled - check dynamically to support mid-operation console opening
-                    if let text = String(data: chunk, encoding: .utf8) {
-                        await MainActor.run {
-                            GlobalConsoleManager.shared.appendOutput(text, source: CurrentPage.homebrew.title)
-                        }
-                    }
-                }
-
-                // Read error output
-                errorData = errorHandle.readDataToEndOfFile()
-
-                continuation.resume(returning: (outputData, errorData))
+        await MainActor.run {
+            runningProcesses.append(process)
+            isOperationRunning = true
+        }
+        let result = await BrewProcessOutput.collect(process, stdout: outputPipe, stderr: errorPipe) { text in
+            DispatchQueue.main.async {
+                GlobalConsoleManager.shared.appendOutput(text, source: CurrentPage.homebrew.title)
             }
         }
-
-        process.waitUntilExit()
-
-        // Clear running state - explicitly trigger SwiftUI update
         await MainActor.run {
-            objectWillChange.send()
-            isOperationRunning = false
-            runningProcess = nil
+            runningProcesses.removeAll { $0 === process }
+            isOperationRunning = !runningProcesses.isEmpty
         }
-
-        let output = String(data: outputData, encoding: .utf8) ?? ""
-        let error = String(data: errorData, encoding: .utf8) ?? ""
-
-        return (output, error)
+        return result
     }
 
-    /// Cancel the currently running Homebrew operation
+    /// Cancel the most recent active operation. Keep its progress visible
+    /// until the process exits and both output pipes have been drained.
     @MainActor func cancelOperation() {
-        guard let process = runningProcess else { return }
-        isOperationRunning = false
-        process.terminate()
-        runningProcess = nil
+        if let process = runningProcesses.last(where: { $0.isRunning }) { process.terminate() }
     }
 
     // MARK: - Package Loading
@@ -396,6 +250,7 @@ class HomebrewController: ObservableObject {
     /// Returns minimal info: name + displayName + description + version + isPinned + tap + tapRbPath
     func streamInstalledPackages(
         cask: Bool,
+        matching names: Set<String>? = nil,
         onPackageFound: @escaping (String, String?, String, String, Bool, String?, String?, Bool) -> Void  // (name, displayName, description, version, isPinned, tap, tapRbPath, installedOnRequest)
     ) async throws {
         let baseDir = cask ? "\(brewPrefix)/Caskroom" : "\(brewPrefix)/Cellar"
@@ -411,35 +266,36 @@ class HomebrewController: ObservableObject {
             return
         }
 
-        let packageCount = packageDirs.filter { !$0.hasPrefix(".") }.count
-        logger.log(.homebrew, "Found \(packageCount) \(cask ? "casks" : "formulae") to process")
-
-        // Process concurrently, stream results as they complete
+        // Intersect with real directory entries before reading any receipts.
+        // Refreshing a single package should never reopen every package on disk.
+        let packages = packageDirs.filter { !$0.hasPrefix(".") && (names?.contains($0) ?? true) }
+        let limit = min(16, max(2, ProcessInfo.processInfo.activeProcessorCount))
+        typealias Row = (String, String?, String, String, Bool, String?, String?, Bool)
         var loadedCount = 0
-        await withTaskGroup(of: (String, String?, String, String, Bool, String?, String?, Bool)?.self) { group in
-            // Add all tasks
-            for packageName in packageDirs where !packageName.hasPrefix(".") {
+        await withTaskGroup(of: Row?.self) { group in
+            var remaining = packages.makeIterator()
+            func addNext() {
+                guard !Task.isCancelled, let packageName = remaining.next() else { return }
                 group.addTask {
+                    guard !Task.isCancelled else { return nil }
                     if cask {
-                        // Casks are always considered installed on request
-                        if let result = await self.getCaskNameDescVersionPin(name: packageName) {
-                            return (result.0, result.1, result.2, result.3, result.4, result.5, result.6, true)
-                        }
-                        return nil
-                    } else {
-                        return await self.getFormulaNameDescVersionPin(name: packageName)
+                        guard let result = await self.getCaskNameDescVersionPin(name: packageName) else { return nil }
+                        return (result.0, result.1, result.2, result.3, result.4, result.5, result.6, true)
                     }
+                    return await self.getFormulaNameDescVersionPin(name: packageName)
                 }
             }
-
-            // Collect results as they complete
-            for await result in group {
-                if let (name, displayName, desc, version, isPinned, tap, tapRbPath, installedOnRequest) = result {
-                    onPackageFound(name, displayName, desc, version, isPinned, tap, tapRbPath, installedOnRequest)
+            for _ in 0..<min(limit, packages.count) { addNext() }
+            while let result = await group.next() {
+                if Task.isCancelled { group.cancelAll(); break }
+                addNext()
+                if let row = result {
+                    onPackageFound(row.0, row.1, row.2, row.3, row.4, row.5, row.6, row.7)
                     loadedCount += 1
                 }
             }
         }
+        try Task.checkCancellation()
 
         let finalLoadedCount = loadedCount
         await MainActor.run {
@@ -447,89 +303,15 @@ class HomebrewController: ObservableObject {
         }
     }
 
-    /// Load minimal package metadata (name, displayName, description, version) from local JWS files
-    /// Much faster than API calls and works offline
-    /// JWS files are already cached by Homebrew after `brew update`
-    func loadMinimalPackageMetadata(cask: Bool) async throws -> [(name: String, displayName: String?, description: String?, version: String?, bundleVersion: String?)] {
-        await MainActor.run {
-            GlobalConsoleManager.shared.appendOutput("Loading available \(cask ? "casks" : "formulae") metadata...\n", source: CurrentPage.homebrew.title)
-        }
-
-        let fileName = cask ? "cask.jws.json" : "formula.jws.json"
-        let apiCachePath = FileManager.default.homeDirectoryForCurrentUser
+    /// Decode both lists from one local snapshot on the browser's background task.
+    func loadAvailableCatalog() throws -> (formulae: [HomebrewCatalog.Entry], casks: [HomebrewCatalog.Entry]) {
+        let api = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Caches/Homebrew/api")
-        let jwsFilePath = apiCachePath.appendingPathComponent(fileName).path
-
-        guard FileManager.default.fileExists(atPath: jwsFilePath) else {
-            throw HomebrewError.commandFailed("JWS file not found: \(fileName). Run 'brew update' first.")
-        }
-
-        // Read JWS file
-        let jwsContent = try String(contentsOfFile: jwsFilePath, encoding: .utf8)
-
-        // Parse JWS structure: {"payload": "json-string-array", "signatures": [...]}
-        // Note: payload is NOT base64-encoded, it's a plain JSON string
-        guard let jwsData = jwsContent.data(using: .utf8),
-              let jwsJson = try JSONSerialization.jsonObject(with: jwsData) as? [String: Any],
-              let payloadString = jwsJson["payload"] as? String,
-              let payloadData = payloadString.data(using: .utf8),
-              let payloadArray = try JSONSerialization.jsonObject(with: payloadData) as? [[String: Any]] else {
-            throw HomebrewError.jsonParseError
-        }
-
-        var results: [(name: String, displayName: String?, description: String?, version: String?, bundleVersion: String?)] = []
-
-        // Extract package metadata from array
-        for packageDict in payloadArray {
-            let name: String
-            let displayName: String?
-            let description = packageDict["desc"] as? String
-            let version: String?
-            let bundleVersion: String?
-
-            if cask {
-                // Casks: token is brew ID, name is array with display name
-                guard let token = packageDict["token"] as? String else { continue }
-                name = token
-                let nameArray = packageDict["name"] as? [String]
-                displayName = nameArray?.first
-
-                // Extract version with OS-specific variation support
-                let rawVersion = packageDict["version"] as? String
-                bundleVersion = packageDict["bundle_version"] as? String
-
-                // Check for OS-specific version in variations
-                let osCodename = getCurrentOSCodename()
-                #if arch(arm64)
-                let isArm = true
-                #else
-                let isArm = false
-                #endif
-
-                version = extractVersionFromVariations(
-                    json: packageDict,
-                    baseVersion: rawVersion,
-                    osCodename: osCodename,
-                    isArm: isArm
-                )
-            } else {
-                // Formulae: name is brew ID (no separate display name)
-                guard let formulaName = packageDict["name"] as? String else { continue }
-                name = formulaName
-                displayName = nil  // Formulae don't have separate display names
-                version = (packageDict["versions"] as? [String: Any])?["stable"] as? String
-                bundleVersion = nil  // Formulae don't have bundle versions
-            }
-
-            results.append((name: name, displayName: displayName, description: description, version: version, bundleVersion: bundleVersion))
-        }
-
-        let resultsCount = results.count
-        await MainActor.run {
-            GlobalConsoleManager.shared.appendOutput("Loaded \(resultsCount) available \(cask ? "casks" : "formulae")\n", source: CurrentPage.homebrew.title)
-        }
-
-        return results
+        // On Intel /usr/local/bin/brew points into /usr/local/Homebrew/bin.
+        let repository = URL(fileURLWithPath: brewPath).resolvingSymlinksInPath()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let key = repository.appendingPathComponent("Library/Homebrew/api/homebrew-1.pem")
+        return try catalog.load(apiDirectory: api, publicKey: key)
     }
 
     /// Load package names from text files (formula_names.txt or cask_names.txt)
@@ -561,7 +343,7 @@ class HomebrewController: ObservableObject {
         // Split by newlines and filter empty lines
         let names = content.components(separatedBy: .newlines)
             .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
+            .filter { HomebrewCatalog.validName($0) }
 
         guard !names.isEmpty else {
             throw HomebrewError.commandFailed("Package names file is empty: \(filePathToUse)")
@@ -575,9 +357,8 @@ class HomebrewController: ObservableObject {
         let cellarPath = "\(brewPrefix)/Cellar/\(name)"
 
         // Find latest version directory
-        guard let versions = try? FileManager.default.contentsOfDirectory(atPath: cellarPath)
-                .filter({ !$0.hasPrefix(".") }),
-              let latestVersion = versions.sorted().last else {
+        guard let versions = try? FileManager.default.contentsOfDirectory(atPath: cellarPath),
+              let latestVersion = HomebrewReceipts.latestFormulaVersion(versions) else {
             return nil
         }
 
@@ -601,7 +382,7 @@ class HomebrewController: ObservableObject {
 
         // Read .rb file for description
         let rbPath = "\(cellarPath)/\(latestVersion)/.brew/\(name).rb"
-        var desc = "No description available"
+        var desc = String(localized: "No description available")
         if let rbContent = try? String(contentsOfFile: rbPath) {
             // Parse desc with regex: desc "..."
             let descRegex = /desc "([^"]+)"/
@@ -624,9 +405,8 @@ class HomebrewController: ObservableObject {
     func getRuntimeDependencies(formulaName: String) -> [String] {
         let cellarPath = "\(brewPrefix)/Cellar/\(formulaName)"
 
-        guard let versions = try? FileManager.default.contentsOfDirectory(atPath: cellarPath)
-                .filter({ !$0.hasPrefix(".") }),
-              let latestVersion = versions.sorted().last else {
+        guard let versions = try? FileManager.default.contentsOfDirectory(atPath: cellarPath),
+              let latestVersion = HomebrewReceipts.latestFormulaVersion(versions) else {
             return []
         }
 
@@ -664,12 +444,12 @@ class HomebrewController: ObservableObject {
         var globResult = glob_t()
         defer { globfree(&globResult) }
 
-        guard glob(globPattern, 0, nil, &globResult) == 0,
-              globResult.gl_pathc > 0,
-              let firstPath = globResult.gl_pathv[0],
-              let caskFilePath = String(validatingUTF8: firstPath) else {
-            return nil
+        guard glob(globPattern, 0, nil, &globResult) == 0 else { return nil }
+        let files = (0..<Int(globResult.gl_pathc)).compactMap { index -> String? in
+            guard let path = globResult.gl_pathv[index] else { return nil }
+            return String(validatingUTF8: path)
         }
+        guard let caskFilePath = HomebrewReceipts.newestCaskRecord(files) else { return nil }
 
         // Extract version from path: .metadata/<version>/<timestamp>/Casks/...
         let pathComponents = caskFilePath.components(separatedBy: "/")
@@ -691,8 +471,13 @@ class HomebrewController: ObservableObject {
 
         // Read displayName and description from the cask file (.rb or .json)
         var displayName: String? = nil
-        var desc = "No description available"
-        if let fileContent = try? String(contentsOfFile: caskFilePath) {
+        var desc = String(localized: "No description available")
+        if caskFilePath.hasSuffix(".json"),
+           let data = try? Data(contentsOf: URL(fileURLWithPath: caskFilePath)),
+           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            displayName = (json["name"] as? [String])?.first
+            desc = json["desc"] as? String ?? desc
+        } else if let fileContent = try? String(contentsOfFile: caskFilePath) {
             // Extract name (display name) - casks can have multiple names, take first
             let nameRegex = /name "([^"]+)"/
             if let match = fileContent.firstMatch(of: nameRegex) {
@@ -732,7 +517,9 @@ class HomebrewController: ObservableObject {
 
     /// Fetch type-safe package details from Homebrew API
     /// Returns either FormulaDetails or CaskDetails wrapped in PackageDetailsType
-    func getPackageDetailsTyped(name: String, cask: Bool) async throws -> PackageDetailsType {
+    func getPackageDetails(name: String, cask: Bool) async throws -> (PackageDetailsType, HomebrewAnalytics?) {
+        guard HomebrewCatalog.validName(name) else { throw HomebrewError.packageNotFound }
+        try Task.checkCancellation()
         // First check Homebrew's local cache
         let cacheDir = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Caches/Homebrew/api")
@@ -747,23 +534,28 @@ class HomebrewController: ObservableObject {
         if FileManager.default.fileExists(atPath: cacheFile.path) {
             data = try Data(contentsOf: cacheFile)
         } else {
-            // Fetch from API
-            let url = cask ?
-                URL(string: "https://formulae.brew.sh/api/cask/\(name).json")! :
-                URL(string: "https://formulae.brew.sh/api/formula/\(name).json")!
-
-            (data, _) = try await URLSession.shared.data(from: url)
+            let kind = cask ? "cask" : "formula"
+            guard let url = URL(string: "https://formulae.brew.sh/api/\(kind)/\(name).json") else {
+                throw HomebrewError.packageNotFound
+            }
+            let (content, response) = try await URLSession.shared.data(from: url)
+            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+                throw HomebrewError.packageNotFound
+            }
+            data = content
         }
 
-        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        try Task.checkCancellation()
+        guard let package = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw HomebrewError.jsonParseError
         }
-
-        if cask {
-            return .cask(try parseCaskDetails(json: json, name: name))
-        } else {
-            return .formula(try parseFormulaDetails(json: json, name: name))
-        }
+        let json = catalog.resolved(package)
+        guard json[cask ? "token" : "name"] as? String == name else { throw HomebrewError.packageNotFound }
+        let details: PackageDetailsType = cask
+            ? .cask(try parseCaskDetails(json: json, name: name))
+            : .formula(try parseFormulaDetails(json: json, name: name))
+        // Both belong to the same cached document. Analytics are optional.
+        return (details, parseAnalytics(json: json, cask: cask))
     }
 
     private func parseFormulaDetails(json: [String: Any], name: String) throws -> FormulaDetails {
@@ -771,7 +563,8 @@ class HomebrewController: ObservableObject {
         let description = json["desc"] as? String
         let homepage = json["homepage"] as? String
         let license = json["license"] as? String
-        let version = (json["versions"] as? [String: Any])?["stable"] as? String
+        let stable = (json["versions"] as? [String: Any])?["stable"] as? String
+        let version = HomebrewCatalog.formulaVersion(stable, revision: json["revision"] as? Int)
         let caveats = json["caveats"] as? String
         let dependencies = (json["dependencies"] as? [String]) ?? []
         let conflicts = (json["conflicts_with"] as? [String]) ?? []
@@ -978,63 +771,20 @@ class HomebrewController: ObservableObject {
         )
     }
 
-    func getAnalytics(name: String, cask: Bool) async throws -> HomebrewAnalytics {
-        let cacheDir = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Caches/Homebrew/api")
-
-        let cacheFile = cask ?
-            cacheDir.appendingPathComponent("cask/\(name).json") :
-            cacheDir.appendingPathComponent("formula/\(name).json")
-
-        let data: Data
-
-        // Check local cache first (Homebrew's cache)
-        if FileManager.default.fileExists(atPath: cacheFile.path) {
-            data = try Data(contentsOf: cacheFile)
-        } else {
-            // Fetch from API (Homebrew will cache it automatically)
-            let url = cask ?
-                URL(string: "https://formulae.brew.sh/api/cask/\(name).json")! :
-                URL(string: "https://formulae.brew.sh/api/formula/\(name).json")!
-
-            (data, _) = try await URLSession.shared.data(from: url)
+    private func parseAnalytics(json: [String: Any], cask: Bool) -> HomebrewAnalytics? {
+        guard let analytics = json["analytics"] as? [String: Any],
+              let install = analytics["install"] as? [String: Any] else { return nil }
+        func count(_ period: String) -> Int? {
+            guard let counts = install[period] as? [String: Int] else { return nil }
+            return cask ? counts.values.first : counts.values.reduce(0, +)
         }
-
-        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let analytics = json["analytics"] as? [String: Any] else {
-            throw HomebrewError.jsonParseError
-        }
-
-        if cask {
-            // Cask: simpler structure {"install": {"30d": {"name": 123}}}
-            let install = analytics["install"] as? [String: Any]
-            let install30d = (install?["30d"] as? [String: Int])?.values.first
-            let install90d = (install?["90d"] as? [String: Int])?.values.first
-            let install365d = (install?["365d"] as? [String: Int])?.values.first
-
-            return HomebrewAnalytics(
-                install30d: install30d,
-                install90d: install90d,
-                install365d: install365d
-            )
-        } else {
-            // Formula: only fetch install counts (not install_on_request or build_error)
-            let install = analytics["install"] as? [String: Any]
-            let install30d = (install?["30d"] as? [String: Int])?.values.reduce(0, +)
-            let install90d = (install?["90d"] as? [String: Int])?.values.reduce(0, +)
-            let install365d = (install?["365d"] as? [String: Int])?.values.reduce(0, +)
-
-            return HomebrewAnalytics(
-                install30d: install30d,
-                install90d: install90d,
-                install365d: install365d
-            )
-        }
+        return HomebrewAnalytics(install30d: count("30d"), install90d: count("90d"), install365d: count("365d"))
     }
 
     // MARK: - Package Management
 
     func installPackage(name: String, cask: Bool, force: Bool = false) async throws {
+        guard HomebrewCatalog.validName(name, allowTap: true) else { throw HomebrewError.packageNotFound }
         logger.log(.homebrew, "📦 Installing package: \(name) (type: \(cask ? "cask" : "formula"))")
 
         var arguments = ["install"]
@@ -1080,6 +830,7 @@ class HomebrewController: ObservableObject {
     }
 
     func adoptCask(token: String) async throws {
+        guard HomebrewCatalog.validName(token, allowTap: true) else { throw HomebrewError.packageNotFound }
         logger.log(.homebrew, "🔄 Adopting cask: \(token)")
 
         let arguments = ["install", "--cask", "--adopt", "--no-quarantine", token]
@@ -1108,19 +859,17 @@ class HomebrewController: ObservableObject {
         }
     }
 
-    func uninstallPackage(name: String, ignoreDependencies: Bool = false) async throws {
+    func uninstallPackage(name: String, cask: Bool, ignoreDependencies: Bool = false) async throws {
+        let options = ignoreDependencies ? ["--ignore-dependencies"] : []
+        guard let arguments = HomebrewPackageID.arguments(.uninstall, name: name, cask: cask, options: options)
+        else { throw HomebrewError.packageNotFound }
         logger.log(.homebrew, "🗑️ Uninstalling package: \(name)")
 
         // Check if pinned and unpin automatically (user is choosing to uninstall, pin doesn't matter)
         let pinPath = "\(brewPrefix)/var/homebrew/pinned/\(name)"
-        if FileManager.default.fileExists(atPath: pinPath) {
+        if !cask && FileManager.default.fileExists(atPath: pinPath) {
             logger.log(.homebrew, "📌 Package is pinned, unpinning before uninstall...")
             try await unpinPackage(name: name)
-        }
-
-        var arguments = ["uninstall", name]
-        if ignoreDependencies {
-            arguments.append("--ignore-dependencies")
         }
 
         do {
@@ -1146,7 +895,8 @@ class HomebrewController: ObservableObject {
     }
 
     func pinPackage(name: String) async throws {
-        let arguments = ["pin", name]
+        guard HomebrewCatalog.validName(name, allowTap: true) else { throw HomebrewError.packageNotFound }
+        let arguments = ["pin", "--formula", name]
         let result = try await runBrewCommand(arguments)
 
         if !result.error.isEmpty && result.error.contains("Error") {
@@ -1155,7 +905,8 @@ class HomebrewController: ObservableObject {
     }
 
     func unpinPackage(name: String) async throws {
-        let arguments = ["unpin", name]
+        guard HomebrewCatalog.validName(name, allowTap: true) else { throw HomebrewError.packageNotFound }
+        let arguments = ["unpin", "--formula", name]
         let result = try await runBrewCommand(arguments)
 
         if !result.error.isEmpty && result.error.contains("Error") {
@@ -1163,10 +914,11 @@ class HomebrewController: ObservableObject {
         }
     }
 
-    func upgradePackage(name: String) async throws {
+    func upgradePackage(name: String, cask: Bool) async throws {
         logger.log(.homebrew, "⬆️ Upgrading package: \(name)")
 
-        let arguments = ["upgrade", name]
+        guard let arguments = HomebrewPackageID.arguments(.upgrade, name: name, cask: cask)
+        else { throw HomebrewError.packageNotFound }
 
         do {
             let result = try await runBrewCommand(arguments)
@@ -1190,15 +942,6 @@ class HomebrewController: ObservableObject {
         if result.error.contains("Error") {
             throw HomebrewError.commandFailed(result.error)
         }
-    }
-
-    /// Outdated package information with versions
-    struct HomebrewOutdatedPackage {
-        let name: String
-        let installedVersion: String
-        let availableVersion: String
-        let isPinned: Bool
-        let isCask: Bool
     }
 
     /// Get outdated packages using hybrid approach: API for core packages, .rb file reading for tap packages
@@ -1257,8 +1000,10 @@ class HomebrewController: ObservableObject {
     /// Check core Homebrew packages using public API (fast)
     /// Returns tuple: (outdatedPackages, apiFailedPackages)
     private func checkCorePackagesViaAPI(_ packages: [InstalledPackage]) async -> (outdated: [HomebrewOutdatedPackage], apiFailed: [InstalledPackage]) {
+        let catalog = self.catalog
         // Fetch latest versions from API using parallel requests
-        let latestVersions = await withTaskGroup(of: (String, String?, String?, Int?, Bool).self, returning: [String: (String, String?, Int?, Bool)].self) { group in
+        typealias Lookup = (id: HomebrewPackageID, version: String?, bundle: String?)
+        let latestVersions = await withTaskGroup(of: Lookup.self, returning: [HomebrewPackageID: (String, String?)].self) { group in
             for package in packages {
                 group.addTask {
                     // Construct API URL based on package type
@@ -1267,7 +1012,7 @@ class HomebrewController: ObservableObject {
                         : "https://formulae.brew.sh/api/formula/\(package.name).json"
 
                     guard let url = URL(string: urlString) else {
-                        return (package.name, nil, nil, nil, package.isCask)
+                        return (package.packageID, nil, nil)
                     }
 
                     // Use cache policy to bypass HTTP cache (prevents stale API data after upgrades)
@@ -1275,58 +1020,27 @@ class HomebrewController: ObservableObject {
                     let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData)
 
                     guard let (data, _) = try? await URLSession.shared.data(for: request),
-                          let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                        return (package.name, nil, nil, nil, package.isCask)
+                          let response = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                          response[package.isCask ? "token" : "name"] as? String == package.name else {
+                        return (package.packageID, nil, nil)
                     }
 
+                    let json = catalog.resolved(response)
                     if package.isCask {
-                        // Casks: Extract version and bundle version
-                        let rawVersion = json["version"] as? String
-                        let bundleVersion = json["bundle_version"] as? String
-
-                        // Check for OS-specific version in variations
-                        let osCodename = getCurrentOSCodename()
-                        #if arch(arm64)
-                        let isArm = true
-                        #else
-                        let isArm = false
-                        #endif
-
-                        let versionToUse = extractVersionFromVariations(
-                            json: json,
-                            baseVersion: rawVersion,
-                            osCodename: osCodename,
-                            isArm: isArm
-                        )
-
-                        // Strip revision suffix for casks (handles Sparkle updates)
-                        let version = versionToUse?.stripBrewRevisionSuffix()
-
-                        return (package.name, version, bundleVersion, nil, true)
+                        let version = (json["version"] as? String)?.stripBrewRevisionSuffix()
+                        return (package.packageID, version, json["bundle_version"] as? String)
                     } else {
-                        // Formulae: Extract version and revision separately
-                        let rawVersion = (json["versions"] as? [String: Any])?["stable"] as? String
+                        let stable = (json["versions"] as? [String: Any])?["stable"] as? String
                         let revision = json["revision"] as? Int ?? 0
-
-                        // Build full version with revision for formulae (don't strip)
-                        let version: String?
-                        if let rawVersion = rawVersion {
-                            version = revision > 0 ? "\(rawVersion)_\(revision)" : rawVersion
-                        } else {
-                            version = nil
-                        }
-
-                        return (package.name, version, nil, revision, false)
+                        let version = HomebrewCatalog.formulaVersion(stable, revision: revision)
+                        return (package.packageID, version, nil)
                     }
                 }
             }
 
-            // Collect results into dictionary (version, bundleVersion, revision, isCask)
-            var results: [String: (String, String?, Int?, Bool)] = [:]
-            for await (name, version, bundleVersion, revision, isCask) in group {
-                if let version = version {
-                    results[name] = (version, bundleVersion, revision, isCask)
-                }
+            var results: [HomebrewPackageID: (String, String?)] = [:]
+            for await (id, version, bundleVersion) in group {
+                if let version { results[id] = (version, bundleVersion) }
             }
             return results
         }
@@ -1376,7 +1090,7 @@ class HomebrewController: ObservableObject {
                 installedBundleVersion = nil
             }
 
-            if let (latestVersion, apiBundleVersion, _, _) = latestVersions[package.name] {
+            if let (latestVersion, apiBundleVersion) = latestVersions[package.packageID] {
                 // API call succeeded - package exists in public API
 
                 // Determine if update is available
@@ -1465,9 +1179,8 @@ class HomebrewController: ObservableObject {
                 } else {
                     // For formulae, need to find the version directory
                     let cellarPath = "\(brewPrefix)/Cellar/\(package.name)"
-                    guard let versions = try? FileManager.default.contentsOfDirectory(atPath: cellarPath)
-                            .filter({ !$0.hasPrefix(".") }),
-                          let latestVersion = versions.sorted().last else {
+                    guard let versions = try? FileManager.default.contentsOfDirectory(atPath: cellarPath),
+                          let latestVersion = HomebrewReceipts.latestFormulaVersion(versions) else {
                         continue
                     }
                     receiptPath = "\(cellarPath)/\(latestVersion)/INSTALL_RECEIPT.json"
@@ -1988,21 +1701,6 @@ class HomebrewController: ObservableObject {
     }
 
     func calculateCaskSize(name: String) async -> (Int64, String) {
-        // Special case for Pearcleaner (running app, not in sortedApps)
-        if name == "pearcleaner" {
-            let pearcleanerPath = URL(fileURLWithPath: "/Applications/Pearcleaner.app")
-            guard FileManager.default.fileExists(atPath: pearcleanerPath.path) else {
-                return (0, "0 KB")
-            }
-
-            let totalBytes = totalSizeOnDisk(for: pearcleanerPath)
-            let bytesToFormat = totalBytes
-            let formatted = await MainActor.run {
-                ByteCountFormatter.string(fromByteCount: bytesToFormat, countStyle: .file)
-            }
-            return (totalBytes, formatted)
-        }
-
         // For casks, get size from AppState.sortedApps (actual installed app)
         // Must access sortedApps on MainActor
         let appInfo = await MainActor.run {
@@ -2131,7 +1829,7 @@ class HomebrewController: ObservableObject {
         var totalSize: Int64 = 0
 
         for identifier in pkgIdentifiers {
-            if let receipt = receipts.first(where: { ($0.packageIdentifier() as? String) == identifier }),
+            if let receipt = receipts.first(where: { $0.identifier == identifier }),
                let bomInfo = PKGManager.getBOMInfo(for: receipt) {
                 totalSize += bomInfo.totalSize
             }
@@ -2208,7 +1906,8 @@ class HomebrewController: ObservableObject {
 
     // Get full package info from brew info
     private func getPackageDetailsFromBrew(fullName: String, cask: Bool) async throws -> HomebrewSearchResult? {
-        let arguments = ["info", "--json=v2", fullName]
+        guard let arguments = HomebrewPackageID.arguments(.info, name: fullName, cask: cask, options: ["--json=v2"])
+        else { throw HomebrewError.packageNotFound }
         let result = try await runBrewCommand(arguments)
 
         guard let jsonData = result.output.data(using: .utf8),
@@ -2217,15 +1916,16 @@ class HomebrewController: ObservableObject {
         }
 
         let array = cask ? (json["casks"] as? [[String: Any]]) : (json["formulae"] as? [[String: Any]])
-        guard let item = array?.first else {
+        guard let original = array?.first else {
             return nil
         }
-
-        let name = cask ? (item["full_token"] as? String ?? "") : (item["full_name"] as? String ?? "")
+        let item = catalog.resolved(original)
+        let name = cask ? (original["full_token"] as? String ?? "") : (original["full_name"] as? String ?? "")
         let desc = item["desc"] as? String
         let homepage = item["homepage"] as? String
         let license = item["license"] as? String
-        let version: String? = cask ? (item["version"] as? String) : ((item["versions"] as? [String: Any])?["stable"] as? String)
+        let stable = (item["versions"] as? [String: Any])?["stable"] as? String
+        let version = cask ? (item["version"] as? String) : HomebrewCatalog.formulaVersion(stable, revision: item["revision"] as? Int)
         let dependencies: [String]
         if cask {
             let dependsOn = item["depends_on"] as? [String: Any]
@@ -2300,6 +2000,7 @@ class HomebrewController: ObservableObject {
 
         return HomebrewSearchResult(
             name: name,
+            isCask: cask,
             displayName: nil,  // Not loaded for tap packages
             description: desc,
             homepage: homepage,

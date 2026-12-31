@@ -1,3 +1,4 @@
+// Modified for the personal Pear Review build on 2026-12-30.
 //
 //  SettingsWindow.swift
 //  Pearcleaner
@@ -9,262 +10,370 @@ import SwiftUI
 import AlinFoundation
 
 struct SettingsView: View {
-    @EnvironmentObject var appState: AppState
-    @EnvironmentObject var fsm: FolderSettingsManager
-    @Environment(\.colorScheme) var colorScheme
-    @EnvironmentObject var updater: Updater
-    @AppStorage("settings.general.glass") private var glass: Bool = false
+    @Environment(\.colorScheme) private var colorScheme
     @AppStorage("settings.general.selectedTab") private var selectedTab: CurrentTabView = .general
-    @AppStorage("settings.interface.scrollIndicators") private var scrollIndicators: Bool = false
+    @AppStorage("settings.interface.scrollIndicators") private var scrollIndicators = false
+    @AppStorage("settings.general.searchSensitivity") private var sensitivity: SearchSensitivityLevel = .strict
     @State private var showPerms = false
-    @State private var toolbarRefreshTrigger = false
-    @ObservedObject private var helperToolManager = HelperToolManager.shared
+    @State private var windowReady = false
+    @State private var searchText = ""
+    @State private var searchRequest = 0
+    @State private var destination: SettingsItem?
+    @State private var revealRequest = 0
+    @State private var history = NavigationHistory<CurrentTabView>()
+    @Environment(\.controlActiveState) private var activeState
+    @Environment(\.sidebarRowSize) private var rowSize
+    @ObservedObject private var themeManager = ThemeManager.shared
 
     var body: some View {
+        layout
+            .task {
+                // WindowManager configures the title bar after creating the hosting controller.
+                // Publish the initial tab and its actions once the window is attached.
+                await Task.yield()
+                guard !Task.isCancelled else { return }
+                if #available(macOS 27, *) { history.visit(selectedTab) }
+                windowReady = true
+            }
+            .onChange(of: selectedTab) { tab in
+                // Deep links and the About menu can target an already open settings window.
+                if #available(macOS 27, *), windowReady { history.visit(tab) }
+                if destination?.tab != tab { clearSearch() }
+            }
+            .onChange(of: activeState) { state in
+                if #available(macOS 27, *), state == .key, history.current == nil {
+                    history.visit(selectedTab)
+                }
+            }
+            .onChange(of: sensitivity) { level in
+                if level != .deep && destination == .logContent { destination = nil }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { event in
+                if (event.object as? NSWindow)?.frameAutosaveName == "settings" {
+                    clearSearch()
+                    history = NavigationHistory<CurrentTabView>()
+                }
+            }
+            .sheet(isPresented: $showPerms) {
+                PermissionsSheetView()
+            }
+    }
 
-        HStack(spacing: 0) {
-            sidebarView
-                .padding(8)
-            detailView
-                .padding(.top)
+    @ViewBuilder
+    private var layout: some View {
+        if #available(macOS 27.0, *) {
+            NavigationSplitView {
+                sidebar
+                    .environment(\.defaultMinListRowHeight, iconSize + 12)
+                    .safeAreaInset(edge: .top, spacing: 0) {
+                        VStack(spacing: 0) {
+                            NativeSearchField(text: query, placeholder: String(localized: "Search"),
+                                              identifier: "settings-search", request: searchRequest,
+                                              submit: submitSearch)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 9)
+                            Divider()
+                        }
+                    }
+                    .onReceive(NotificationCenter.default.publisher(for: .focusUtilitySearch)) { _ in
+                        if acceptsCommands { searchRequest &+= 1 }
+                    }
+                    .toolbar(removing: .sidebarToggle)
+                    .navigationSplitViewColumnWidth(min: 195, ideal: 231, max: 300)
+            } detail: {
+                detailView
+                    .background(theme(for: colorScheme).primaryBG)
+                    .navigationTitle(windowReady ? selectedTab.title : "")
+                    .toolbar { settingsToolbar }
+            }
+            .tint(customAccent)
+        } else {
+            HStack(spacing: 0) {
+                sidebar
+                    .scrollContentBackground(.hidden)
+                    .padding(.top, 35)
+                    .frame(width: 180)
+                    .ifGlassMain()
+                    .padding(8)
+                detailView
+                    .padding(.top)
+            }
+            .ignoresSafeArea(edges: .top)
+            .background(backgroundView(color: theme(for: colorScheme).primaryBG))
+            .toolbarBackground(.hidden, for: .windowToolbar)
+            .toolbar { settingsToolbar }
         }
-        .ignoresSafeArea(edges: .top)
-        .background(backgroundView(color: ThemeColors.shared(for: colorScheme).primaryBG))
-        .toolbarBackground(.hidden, for: .windowToolbar)
-        .onAppear {
-            // Force toolbar refresh by toggling state
-            DispatchQueue.main.async {
-                toolbarRefreshTrigger.toggle()
+    }
+
+    // Let the system accent follow the active window unless a custom theme is in use.
+    private var customAccent: Color? {
+        let colors = colorScheme == .dark ? themeManager.customDarkColorsString : themeManager.customLightColorsString
+        return colors.isEmpty ? nil : theme(for: colorScheme).accent
+    }
+
+    private enum Selection: Hashable {
+        case tab(CurrentTabView)
+        case setting(SettingsItem)
+    }
+
+    private var searching: Bool { !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+
+    // Invalidate the old result before Return can select a new one in the same event cycle.
+    private var query: Binding<String> {
+        Binding(get: { searchText }, set: {
+            destination = nil
+            searchText = $0
+        })
+    }
+
+    private var matches: [SettingsItem] {
+        SettingsItem.matches(searchText, deepSearch: sensitivity == .deep)
+    }
+
+    private var selection: Binding<Selection?> {
+        Binding {
+            searching ? destination.map(Selection.setting) : .tab(selectedTab)
+        } set: { choice in
+            switch choice {
+            case .tab(let tab): selectedTab = tab
+            case .setting(let item): reveal(item)
+            case nil: break
             }
         }
-        .toolbar {
-            ToolbarItem { Spacer() }
+    }
 
-            // Conditional toolbar items based on selected tab
-            ToolbarItemGroup {
-                Group {
-                    switch selectedTab {
-                    case .helper:
-                        // Helper tab toolbar items
-                        Button {
-                            helperToolManager.openSMSettings()
-                        } label: {
-                            Label("Login Items", systemImage: "gear")
-                                .labelStyle(.iconOnly)
-                                .help("Login Items")
-                        }
+    private func submitSearch() {
+        guard acceptsCommands else { return }
+        let results = matches
+        // Returning to the search field with ⌘F keeps an existing result selected.
+        if let destination, results.contains(destination) {
+            reveal(destination)
+        } else if let first = results.first {
+            reveal(first)
+        }
+    }
 
-                        Button {
-                            Task {
-                                await helperToolManager.manageHelperTool(action: .uninstall)
-                            }
-                        } label: {
-                            Label("Unregister Service", systemImage: "trash")
-                                .labelStyle(.iconOnly)
-                                .help("Unregister Service")
-                        }
+    private func reveal(_ item: SettingsItem) {
+        guard matches.contains(item) else { return }
+        if item == .permissions {
+            showPerms = true
+            return
+        }
+        destination = item
+        selectedTab = item.tab
+        revealRequest &+= 1
+    }
 
-                        Button {
-                            showCustomAlert(title: "Reset BTM", message: "This resets the whole Background Task Management database and will clear your 'Open at Login' and 'App Background Activity' list.", style: .warning, onOk: {
-                                Task {
-                                    let _ = await helperToolManager.nuclearResetHelper()
+    private func clearSearch() {
+        destination = nil
+        searchText = ""
+    }
+
+    private var acceptsCommands: Bool {
+        guard let window = NSApp.keyWindow, window.frameAutosaveName == "settings",
+              window.attachedSheet == nil, window.sheetParent == nil, NSApp.modalWindow == nil,
+              !showPerms else { return false }
+        return (window.firstResponder as? NSTextView)?.hasMarkedText() != true
+    }
+
+    private func navigate(backward: Bool) {
+        guard acceptsCommands else { return }
+        let page = backward ? history.goBack() : history.goForward()
+        guard let page else { return }
+        clearSearch()
+        selectedTab = page
+    }
+
+    private var sidebar: some View {
+        List(selection: selection) {
+            if #available(macOS 27, *), searching {
+                let results = matches
+                if results.isEmpty {
+                    Text("No results found")
+                        .foregroundStyle(.secondary)
+                        .selectionDisabled()
+                } else {
+                    ForEach(CurrentTabView.allCases, id: \.self) { tab in
+                        let items = results.filter { $0.tab == tab }
+                        if !items.isEmpty {
+                            Section(tab.title) {
+                                ForEach(items) { item in
+                                    if item == .permissions {
+                                        // Present the sheet only on explicit activation, never just by arrowing past it.
+                                        Button { reveal(item) } label: {
+                                            Text(item.title)
+                                                .frame(maxWidth: .infinity, alignment: .leading)
+                                                .contentShape(Rectangle())
+                                        }
+                                        .buttonStyle(.plain)
+                                        .selectionDisabled()
+                                    } else {
+                                        Text(item.title)
+                                            .lineLimit(3)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                            .tag(Selection.setting(item))
+                                    }
                                 }
-                            })
-
-                        } label: {
-                            Label("Nuclear Reset", systemImage: "exclamationmark.triangle")
-                                .labelStyle(.iconOnly)
-                                .help("Reset Background Task Management database")
-                        }
-//                        Button {
-//                            Task {
-//                                await helperToolManager.manageHelperTool(action: .reinstall)
-//                            }
-//                        } label: {
-//                            Label("Reinstall Service", systemImage: "arrow.clockwise")
-//                                .labelStyle(.iconOnly)
-//                                .help("Force Reinstall Service (fixes desync)")
-//                        }
-
-//                        #if DEBUG
-//                        Button {
-//                            Task {
-//                                let _ = await helperToolManager.nuclearResetHelper()
-//                            }
-//                        } label: {
-//                            Label("Nuclear Reset", systemImage: "exclamationmark.triangle")
-//                                .labelStyle(.iconOnly)
-//                                .help("Nuclear Reset (last resort - clears ALL helper instances)")
-//                        }
-//                        .foregroundStyle(.red)
-//                        #endif
-
-                    case .about:
-                        // About tab toolbar item
-                        Button(action: {
-                            NSWorkspace.shared.open(URL(string: "https://github.com/sponsors/alienator88")!)
-                        }, label: {
-                            Label {
-                                Text("Sponsor")
-                                    .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-                                    .font(.body)
-                                    .bold()
-                            } icon: {
-                                Image(systemName: "heart")
-                                    .resizable()
-                                    .scaledToFit()
-                                    .frame(width: 16, height: 16)
-                                    .foregroundStyle(.pink)
                             }
-                            .labelStyle(.titleAndIcon)
-                        })
-
-                    default:
-                        // No toolbar items for other tabs
-                        EmptyView()
+                        }
                     }
                 }
-                .id(toolbarRefreshTrigger)
+            } else if #available(macOS 27, *) {
+                Section { pageRows([.general, .interface, .folders]) }
+                Section { pageRows([.update]) }
+                Section { pageRows([.about]) }
+            } else {
+                pageRows(CurrentTabView.allCases)
             }
+        }
+        .listStyle(.sidebar)
+        .accessibilityLabel("Settings")
+        .scrollIndicators(scrollIndicators ? .automatic : .never)
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            ViewThatFits(in: .horizontal) {
+                HStack {
+                    versionButton
+                    Spacer(minLength: 8)
+                    permissionsButton
+                }
+                VStack(spacing: 8) {
+                    permissionsButton
+                    versionButton
+                }
+            }
+            .buttonStyle(.borderless)
+            .padding(12)
         }
     }
 
-
-    /// Sidebar view for navigation items
-    @ViewBuilder
-    private var sidebarView: some View {
-        VStack(alignment: .center, spacing: 4) {
-
-            Spacer().frame(height: 35)
-
-            VStack(alignment: .leading, spacing: 0) {
-                SidebarItemView(title: CurrentTabView.general.title, systemImage: "gear", isSelected: selectedTab == .general) {
-                    selectedTab = .general
-                }
-                SidebarItemView(title: CurrentTabView.interface.title, systemImage: "macwindow", isSelected: selectedTab == .interface) {
-                    selectedTab = .interface
-                }
-                SidebarItemView(title: CurrentTabView.folders.title, systemImage: "folder", isSelected: selectedTab == .folders) {
-                    selectedTab = .folders
-                }
-                SidebarItemView(title: CurrentTabView.update.title, systemImage: "cloud", isSelected: selectedTab == .update) {
-                    selectedTab = .update
-                }
-                SidebarItemView(title: CurrentTabView.helper.title, systemImage: "key", isSelected: selectedTab == .helper) {
-                    selectedTab = .helper
-                }
-                SidebarItemView(title: CurrentTabView.about.title, systemImage: "info.circle", isSelected: selectedTab == .about) {
-                    selectedTab = .about
-                }
-            }
-
-
-
-            Spacer()
-
-            HStack {
-                Button() {
-                    updateOnMain {
-                        selectedTab = .about
-                    }
-                } label: {
-                    Text(verbatim: "v\(Bundle.main.version)".uppercased())
-                        .font(.footnote)
-                }
-
-                Divider().frame(height: 10)
-
-                Button() {
-                    showPerms.toggle()
-                } label: {
-                    Text(String(localized: "Permissions").uppercased())
-                        .font(.footnote)
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                }
-                .sheet(isPresented: $showPerms, content: {
-                    PermissionsSheetView()
-                })
-            }
-            .controlSize(.small)
-            .buttonStyle(.plain)
-            .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-            .padding(.vertical, 8)
-            .padding(.horizontal, 14)
-            .controlGroup(Capsule(style: .continuous), level: .primary)
-
+    private var iconSize: CGFloat {
+        switch rowSize {
+        case .small: 16
+        case .large: 24
+        default: 20
         }
-        .padding(.bottom)
-        .padding(.horizontal)
-        .frame(width: 180)
-        .ifGlassMain()
     }
 
-    /// Detail view content based on the selected tab
+    private func pageRows(_ pages: [CurrentTabView]) -> some View {
+        ForEach(pages, id: \.self) { tab in
+            tabLabel(tab).tag(Selection.tab(tab))
+        }
+    }
+
     @ViewBuilder
+    private func tabLabel(_ tab: CurrentTabView) -> some View {
+        let label = Label {
+            Text(tab.title)
+        } icon: {
+            if #available(macOS 27, *) {
+                Image(systemName: tab.sidebarIcon)
+                    .font(.system(size: iconSize * 0.63, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: iconSize, height: iconSize)
+                    .background(tab.iconColor.gradient, in: RoundedRectangle(cornerRadius: iconSize * 0.23))
+                    .opacity(activeState == .inactive ? 0.65 : 1)
+            } else {
+                Image(systemName: tab.sidebarIcon)
+            }
+        }
+        label
+    }
+
+    private var versionButton: some View {
+        Button {
+            clearSearch()
+            selectedTab = .about
+        } label: {
+            Text(verbatim: "v\(Bundle.main.version) (\(Bundle.main.buildVersion))")
+                .monospacedDigit()
+        }
+        .accessibilityLabel("About")
+        .accessibilityValue(Text(verbatim: "\(Bundle.main.version) (\(Bundle.main.buildVersion))"))
+        .help("About")
+    }
+
+    private var permissionsButton: some View {
+        Button("Permissions") { showPerms = true }
+    }
+
     private var detailView: some View {
-        ScrollView() {
-            // The actual detail views wrapped inside the VStack
-            switch selectedTab {
-            case .general:
-                GeneralSettingsTab()
-                    .environmentObject(appState)
-            case .interface:
-                InterfaceSettingsTab()
-            case .folders:
-                FolderSettingsTab()
-            case .update:
-                UpdateSettingsTab()
-                    .environmentObject(updater)
-            case .helper:
-                HelperSettingsTab()
-            case .about:
-                AboutSettingsTab()
-            }
+        ScrollViewReader { proxy in
+            pane
+                .environment(\.highlightedSetting, destination)
+                .id(selectedTab)
+                .task(id: revealRequest) {
+                    guard destination != nil else { return }
+                    await Task.yield()
+                    // Typing, clearing the search or hiding a conditional control
+                    // can invalidate the request while the new pane is laid out.
+                    guard !Task.isCancelled, let destination, destination.tab == selectedTab,
+                          matches.contains(destination) else { return }
+                    proxy.scrollTo(destination, anchor: .center)
+                }
         }
         .scrollIndicators(scrollIndicators ? .automatic : .never)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .padding()
-
     }
 
+    @ViewBuilder
+    private var pane: some View {
+        switch selectedTab {
+        case .general: GeneralSettingsTab()
+        case .interface: InterfaceSettingsTab()
+        case .folders: FolderSettingsTab()
+        case .update: UpdateSettingsTab()
+        case .about: AboutSettingsTab()
+        }
+    }
+
+    @ToolbarContentBuilder
+    private var settingsToolbar: some ToolbarContent {
+        if #available(macOS 27, *), windowReady {
+            ToolbarItemGroup(placement: .navigation) {
+                Button { navigate(backward: true) } label: {
+                    Label("Back", systemImage: "chevron.backward")
+                }
+                .keyboardShortcut("[", modifiers: .command)
+                .disabled(!history.canGoBack)
+                .help("Back")
+                Button { navigate(backward: false) } label: {
+                    Label("Forward", systemImage: "chevron.forward")
+                }
+                .keyboardShortcut("]", modifiers: .command)
+                .disabled(!history.canGoForward)
+                .help("Forward")
+            }
+        }
+
+        ToolbarItemGroup(placement: .primaryAction) {
+            if windowReady && selectedTab == .about {
+                Link(destination: URL(string: "https://github.com/sponsors/alienator88")!) {
+                    Label("Sponsor", systemImage: "heart")
+                }
+                .help("Sponsor")
+            }
+        }
+    }
 }
 
-
-struct SidebarItemView: View {
-    @Environment(\.colorScheme) var colorScheme
-    var title: String
-    var systemImage: String
-    var isSelected: Bool
-    var onTap: () -> Void
-
-    var body: some View {
-        HStack(spacing: 14) {
-            Image(systemName: systemImage)
-                .resizable()
-                .aspectRatio(contentMode: .fit)
-                .foregroundStyle(ThemeColors.shared(for: colorScheme).accent)
-                .frame(width: 20, height: 20)
-            Text(title)
-                .font(.system(size: 14, weight: .regular))
-                .foregroundStyle(isSelected ? ThemeColors.shared(for: colorScheme).primaryText : ThemeColors.shared(for: colorScheme).secondaryText)
-            if !HelperToolManager.shared.isHelperToolInstalled && title.lowercased().contains("helper") {
-                Image(systemName: "exclamationmark.triangle")
-                    .resizable()
-                    .aspectRatio(contentMode: .fit)
-                    .foregroundStyle(.orange)
-                    .frame(width: 14, height: 14)
-                    .help("Please install the helper service")
-            }
-            Spacer()
+private extension CurrentTabView {
+    var iconColor: Color {
+        switch self {
+        case .general: .gray
+        case .interface: .indigo
+        case .folders: .blue
+        case .update: .green
+        case .about: .blue
         }
-        .padding(.vertical, 8)
-        .padding(.leading, 8)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(isSelected ? ThemeColors.shared(for: colorScheme).primaryText.opacity(0.2) : Color.clear)
-        .cornerRadius(6)
-        .contentShape(Rectangle())
-        .onTapGesture {
-            onTap()
+    }
+
+    var sidebarIcon: String {
+        switch self {
+        case .general: return "gearshape"
+        case .interface: return "macwindow"
+        case .folders: return "folder"
+        case .update: return "arrow.down.circle"
+        case .about: return "info.circle"
         }
     }
 }

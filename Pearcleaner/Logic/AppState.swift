@@ -1,3 +1,6 @@
+// Modified for the personal Pear Review build on 2026-12-30.
+// Modified for the personal Pear Review build: macOS 27 compatibility.
+// Revised volume discovery and reporting on 2026-12-29.
 //
 //  AppState.swift
 //  Pearcleaner
@@ -6,6 +9,7 @@
 //
 
 import AlinFoundation
+import Combine
 import FinderSync
 import Foundation
 import SwiftUI
@@ -23,17 +27,43 @@ class AppState: ObservableObject {
     static let shared = AppState()
 
     @Published var appInfo: AppInfo
-    @Published var zombieFile: ZombieFile
-    @Published var sortedApps: [AppInfo] = []
+    private(set) var appListRevision = 0
+    @Published var sortedApps: [AppInfo] = [] {
+        didSet { appListRevision &+= 1 }
+    }
     @Published var selectedItems = Set<URL>()
-    @Published var currentView = CurrentDetailsView.empty
-    @Published var currentPage: CurrentPage  // Initialized from stored preference in init()
+    @Published var currentView = CurrentDetailsView.empty {
+        didSet {
+            if currentView != .files { cancelFileScan() }
+        }
+    }
+    @Published var currentPage: CurrentPage {
+        didSet {
+            if oldValue == .applications && currentPage != .applications && fileScan != nil {
+                currentView = .empty
+            }
+        }
+    }
     @Published var showAlert: Bool = false
     @Published var showDeleteHistory: Bool = false
-    @Published var sidebar: Bool = true
+    // Command routing only. A focus change need not reload every table row.
+    var activeMainWindow: UUID?
     @Published var showProgress: Bool = false
+    @Published var fileScan: FileScanPreview?
+
+    private func cancelFileScan() {
+        guard let scan = fileScan else { return }
+        scan.request.cancel()
+        fileScan = nil
+        appInfo = .empty
+        selectedItems = []
+    }
+
+    @Published var fileScanIssues: [FileScanIssue] = []
+    @Published var isLoadingApps = false
+    @Published var appListIssues: [FileScanIssue] = []
+    var appLoad: Progress?  // Main queue owns the current app-list refresh.
     @Published var isBrewCleanupInProgress: Bool = false
-    @Published var progressStep: Int = 0
     @Published var leftoverProgress: (String, Double) = ("", 0.0)
     @Published var finderExtensionEnabled: Bool = false
     @Published var externalMode: Bool = false
@@ -41,40 +71,33 @@ class AppState: ObservableObject {
     @Published var externalPaths: [URL] = []  // for handling multiple app from drops or deeplinks
     @Published var selectedEnvironment: PathEnv?  // for handling dev environments
     @Published var trashError: Bool = false
-    @Published var isGridMode: Bool = false
+    @Published var isMovingToTrash = false
+    @Published var isArchiving = false
+    var fileReviewID = UUID()
 
-    // Volume information
-    @Published var volumeInfos: [VolumeInfo] = []
-    @Published var volumeAnimationShown: Bool = false
+    @Published private(set) var volumeInfos: [VolumeInfo] = []
+    @Published private(set) var isLoadingVolumes = false
+    private var volumeEvents: AnyCancellable?
+    private var volumeRefreshPending = false
 
     // Per-app sensitivity level (session-only, not persisted)
     @Published var perAppSensitivity: [String: SearchSensitivityLevel] = [:]
 
-    func getBundleSize(for appInfo: AppInfo, updateState: @escaping (Int64) -> Void) {
-        DispatchQueue.global(qos: .userInitiated).async {
-            // Step 1: Check if the size is available and not 0 in the sortedApps cache
-            if let existingAppInfo = self.sortedApps.first(where: { $0.path == appInfo.path }) {
-                if existingAppInfo.bundleSize > 0 {
-                    // Cached size is available, update the state immediately
-                    DispatchQueue.main.async {
-                        updateState(existingAppInfo.bundleSize)
-                    }
-                    return
-                }
-            }
-
-            // Step 2: If we reach here, we need to calculate the size
-            let calculatedSize = totalSizeOnDisk(for: appInfo.path)
+    // Streaming rows already have a background owner. Only fill missing
+    // sizes for other sources, or explicitly refresh a changed app.
+    func getBundleSize(for app: AppInfo, force: Bool = false, updateState: @escaping (Int64) -> Void = { _ in }) {
+        guard force || (!app.metadataPending && app.bundleSize == 0) else { return }
+        DispatchQueue.global(qos: .utility).async {
+            let size = FileTreeSize.measure(app.targetBundle, work: .appList) ?? totalSizeOnDisk(for: app.targetBundle)
+            let architecture = checkAppBundleArchitecture(at: app.path.path)
             DispatchQueue.main.async {
-                // Update the state and the array
-                updateState(calculatedSize)
-
-                if let index = self.sortedApps.firstIndex(where: { $0.path == appInfo.path }) {
-                    var updatedAppInfo = self.sortedApps[index]
-                    updatedAppInfo.bundleSize = calculatedSize
-                    updatedAppInfo.arch = isOSArm() ? .arm : .intel
-                    self.sortedApps[index] = updatedAppInfo
+                if let index = self.sortedApps.firstIndex(where: { $0.id == app.id }) {
+                    var updated = self.sortedApps[index]
+                    updated.bundleSize = size
+                    updated.arch = architecture
+                    self.sortedApps[index] = updated
                 }
+                updateState(size)
             }
         }
     }
@@ -123,12 +146,6 @@ class AppState: ObservableObject {
             teamIdentifier: nil
         )
 
-        self.zombieFile = ZombieFile(
-            id: UUID(),
-            fileSize: [:],
-            fileIcon: [:]
-        )
-
         updateExtensionStatus()
         NotificationCenter.default.addObserver(
             self,
@@ -162,196 +179,114 @@ class AppState: ObservableObject {
         }
     }
 
-    // Add this method to restore zombie file associations
-    func restoreZombieAssociations() {
-        let zombieStorage = ZombieFileStorage.shared
-
-        // Clean up invalid associations first
-        let validAppPaths = sortedApps.map { $0.path }
-        zombieStorage.cleanupInvalidAssociations(validAppPaths: validAppPaths)
-
-        // For each app that has associations, add the zombie file URLs to their fileSize dictionary
-        // The actual sizes will be calculated later during the scan
-        for appInfo in sortedApps {
-            let associatedFiles = zombieStorage.getAssociatedFiles(for: appInfo.path)
-
-            // Add zombie files to this app's file tracking
-            // We'll add them with size 0 - the real sizes will be calculated during scan
-            for zombieFile in associatedFiles {
-                // Only add if the file still exists
-                if FileManager.default.fileExists(atPath: zombieFile.path) {
-                    // Add to the current appInfo if it matches, or find and update the correct one
-                    if let appIndex = sortedApps.firstIndex(where: { $0.path == appInfo.path }) {
-                        sortedApps[appIndex].fileSize[zombieFile] = 0  // Placeholder size
-                        // Icon will be fetched during normal scan process
-                    }
-                }
-            }
-        }
-    }
-
+    @MainActor
     func loadVolumeInfo() {
-        DispatchQueue.global(qos: .userInitiated).async {
+        if volumeEvents == nil {
+            // Install only for the GUI. A single device can mount several partitions.
+            let center = NSWorkspace.shared.notificationCenter
+            volumeEvents = center.publisher(for: NSWorkspace.didMountNotification)
+                .merge(with: center.publisher(for: NSWorkspace.didUnmountNotification),
+                       center.publisher(for: NSWorkspace.didRenameVolumeNotification))
+                .debounce(for: .milliseconds(150), scheduler: DispatchQueue.main)
+                .sink { [weak self] _ in self?.loadVolumeInfo() }
+        }
+
+        // Coalesce events while an external drive is responding. Never apply a
+        // snapshot made obsolete by a mount, removal or rename during the read.
+        guard !isLoadingVolumes else {
+            volumeRefreshPending = true
+            return
+        }
+        isLoadingVolumes = true
+        Task {
             var volumes: [VolumeInfo] = []
-
-            // First, add root volume (/)
-            if let rootVolume = self.getVolumeInfo(for: URL(fileURLWithPath: "/")) {
-                volumes.append(rootVolume)
-
-                #if DEBUG
-                    // Duplicate for testing
-                    let duplicateRoot = VolumeInfo(
-                        name: "\(rootVolume.name) Debug",
-                        path: rootVolume.path,
-                        icon: rootVolume.icon,
-                        totalSpace: rootVolume.totalSpace,
-                        usedSpace: rootVolume.usedSpace,
-                        realAvailableSpace: rootVolume.realAvailableSpace,
-                        purgeableSpace: rootVolume.purgeableSpace,
-                        isExternal: false
-                    )
-                    volumes.append(duplicateRoot)
-                #endif
+            for await volume in VolumeInfo.readMounted() where !volumeRefreshPending {
+                volumes.append(volume)
+                // Show the startup disk without waiting on a slow external share.
+                if volumeInfos.isEmpty { volumeInfos = volumes }
             }
-
-            // Then enumerate all mounted volumes in /Volumes
-            let volumesPath = "/Volumes"
-            if let volumeContents = try? FileManager.default.contentsOfDirectory(
-                atPath: volumesPath)
-            {
-                for volumeName in volumeContents {
-                    // Skip dot folders (hidden folders like .timemachine)
-                    if volumeName.hasPrefix(".") {
-                        continue
-                    }
-
-                    let volumePath = "\(volumesPath)/\(volumeName)"
-                    let volumeURL = URL(fileURLWithPath: volumePath)
-
-                    // Resolve symlinks
-                    let resolvedURL = volumeURL.resolvingSymlinksInPath()
-
-                    // Skip if it's the same as root (to avoid duplicates)
-                    if resolvedURL.path == "/" {
-                        continue
-                    }
-
-                    // Skip Time Machine volumes
-                    if !self.isTimeMachineVolume(url: resolvedURL) {
-                        if let volumeInfo = self.getVolumeInfo(
-                            for: resolvedURL, displayName: volumeName)
-                        {
-                            volumes.append(volumeInfo)
-                        }
-                    }
-                }
-            }
-
-            DispatchQueue.main.async {
-                // Preserve hasAnimated state from existing volumes
-                for i in 0..<volumes.count {
-                    if let existingVolume = self.volumeInfos.first(where: {
-                        $0.path == volumes[i].path
-                    }) {
-                        volumes[i].hasAnimated = existingVolume.hasAnimated
-                    }
-                }
-                self.volumeInfos = volumes
+            if !volumeRefreshPending && volumes != volumeInfos { volumeInfos = volumes }
+            isLoadingVolumes = false
+            if volumeRefreshPending {
+                volumeRefreshPending = false
+                loadVolumeInfo()
             }
         }
     }
-
-    private func getVolumeInfo(for url: URL, displayName: String? = nil) -> VolumeInfo? {
-        let keys: [URLResourceKey] = [
-            .volumeNameKey,
-            .volumeAvailableCapacityKey,
-            .volumeAvailableCapacityForImportantUsageKey,
-            .volumeTotalCapacityKey,
-            .volumeIsRemovableKey,
-            .volumeIsEjectableKey,
-        ]
-
-        guard let resource = try? url.resourceValues(forKeys: Set(keys)),
-            let total = resource.volumeTotalCapacity,
-            let availableWithPurgeable = resource.volumeAvailableCapacity,
-            let realAvailable = resource.volumeAvailableCapacityForImportantUsage
-        else {
-            return nil
-        }
-
-        // Use regular available capacity if important usage capacity is 0 (common for DMGs)
-        let effectiveAvailable = realAvailable > 0 ? Int(realAvailable) : availableWithPurgeable
-        let finderTotalAvailable = Int64(effectiveAvailable)
-        let realAvailableSpace = Int64(availableWithPurgeable)
-        let purgeableSpace = max(0, finderTotalAvailable - realAvailableSpace)
-        let realUsedSpace = Int64(total) - finderTotalAvailable
-        let name = displayName ?? resource.volumeName ?? url.lastPathComponent
-        let icon = NSWorkspace.shared.icon(forFile: url.path)
-        icon.size = NSSize(width: 32, height: 32)
-
-        // Debug prints
-        //        print("=== Volume: \(name) ===")
-        //        print("Total: \(ByteCountFormatter.string(fromByteCount: Int64(total), countStyle: .file))")
-        //        print("Available (with purgeable): \(ByteCountFormatter.string(fromByteCount: Int64(availableWithPurgeable), countStyle: .file))")
-        //        print("Available (important usage): \(ByteCountFormatter.string(fromByteCount: Int64(realAvailable), countStyle: .file))")
-        //        print("Calculated used: \(ByteCountFormatter.string(fromByteCount: realUsedSpace, countStyle: .file))")
-        //        print("Calculated purgeable: \(ByteCountFormatter.string(fromByteCount: purgeableSpace, countStyle: .file))")
-        //        print("========================")
-
-        // Check if volume is external (removable or ejectable)
-        let isRemovable = resource.volumeIsRemovable ?? false
-        let isEjectable = resource.volumeIsEjectable ?? false
-        let isExternal = isRemovable || isEjectable
-
-        return VolumeInfo(
-            name: name,
-            path: url.path,
-            icon: Image(nsImage: icon),
-            totalSpace: Int64(total),
-            usedSpace: realUsedSpace,
-            realAvailableSpace: realAvailableSpace,
-            purgeableSpace: purgeableSpace,
-            isExternal: isExternal
-        )
-    }
-
-    private func isTimeMachineVolume(url: URL) -> Bool {
-        let backupsPath = url.appendingPathComponent("Backups.backupdb")
-        let tmDirectoryPath = url.appendingPathComponent(".com.apple.timemachine")
-
-        // Check for common Time Machine indicators
-        let hasBackupsDB = FileManager.default.fileExists(atPath: backupsPath.path)
-        let hasTMDirectory = FileManager.default.fileExists(atPath: tmDirectoryPath.path)
-
-        // Check if volume name contains "TimeMachine"
-        let volumeName = url.lastPathComponent.lowercased()
-        let isNamedTimeMachine =
-            volumeName.contains("timemachine") || volumeName.contains("time machine")
-            || volumeName.contains("time_machine")
-
-        return hasBackupsDB || hasTMDirectory || isNamedTimeMachine
-    }
-
 }
 
-struct VolumeInfo: Identifiable, Equatable {
-    let id = UUID()
+struct VolumeInfo: Identifiable, Equatable, Sendable {
+    var id: String { path }
     let name: String
     let path: String
     let icon: Image
-    let totalSpace: Int64
-    let usedSpace: Int64
-    let realAvailableSpace: Int64
-    let purgeableSpace: Int64
-    let isExternal: Bool
-    var hasAnimated: Bool = false
+    let capacity: VolumeCapacity?
+    let ejectTarget: EjectTarget?
 
-    static func == (lhs: VolumeInfo, rhs: VolumeInfo) -> Bool {
-        return lhs.id == rhs.id && lhs.name == rhs.name && lhs.path == rhs.path
-            && lhs.totalSpace == rhs.totalSpace && lhs.usedSpace == rhs.usedSpace
-            && lhs.realAvailableSpace == rhs.realAvailableSpace
-            && lhs.purgeableSpace == rhs.purgeableSpace && lhs.isExternal == rhs.isExternal
-            && lhs.hasAnimated == rhs.hasAnimated
+    static func readMounted() -> AsyncStream<VolumeInfo> {
+        AsyncStream { stream in
+            DispatchQueue.global(qos: .utility).async {
+                defer { stream.finish() }
+                let mounts = FileManager.default.mountedVolumeURLs(
+                    includingResourceValuesForKeys: nil, options: .skipHiddenVolumes
+                ) ?? []
+                for url in VolumeMounts.visible(in: mounts) {
+                    if let volume = VolumeInfo(url: url) { stream.yield(volume) }
+                }
+            }
+        }
+    }
+
+    private init?(url: URL) {
+        guard url.path == "/" || !Self.isTimeMachineVolume(url: url),
+              let info = try? url.resourceValues(forKeys: EjectTarget.keys.union([.volumeLocalizedNameKey])),
+              info.isVolume != false else { return nil }
+
+        // A missing capacity estimate must not hide an otherwise usable disk.
+        let sizes = try? url.resourceValues(forKeys: [.volumeTotalCapacityKey, .volumeAvailableCapacityKey])
+        let important = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+        capacity = VolumeCapacity(total: sizes?.volumeTotalCapacity, available: sizes?.volumeAvailableCapacity,
+                                  important: important?.volumeAvailableCapacityForImportantUsage)
+        name = info.volumeLocalizedName ?? url.lastPathComponent
+        path = url.path
+        icon = Image(nsImage: NSWorkspace.shared.icon(forFile: url.path))
+        ejectTarget = EjectTarget(url: url, info: info)
+    }
+
+    // A different drive may now be mounted under the same name. Recheck the
+    // mount and its device identity immediately before asking macOS to eject it.
+    struct EjectTarget: Equatable, Sendable {
+        fileprivate static let keys: Set<URLResourceKey> = [
+            .isVolumeKey, .volumeUUIDStringKey, .volumeIsRemovableKey, .volumeIsEjectableKey
+        ]
+        private let path: String
+        private let device: dev_t
+        private let uuid: String?
+
+        fileprivate init?(url: URL, info: URLResourceValues) {
+            guard url.path != "/", info.isVolume == true,
+                  info.volumeIsRemovable == true || info.volumeIsEjectable == true else { return nil }
+            var node = stat()
+            guard lstat(url.path, &node) == 0, node.st_mode & S_IFMT == S_IFDIR else { return nil }
+            path = url.path
+            device = node.st_dev
+            uuid = info.volumeUUIDString
+        }
+
+        func eject() throws {
+            let url = URL(fileURLWithPath: path, isDirectory: true)
+            let info = try url.resourceValues(forKeys: Self.keys)
+            guard Self(url: url, info: info) == self else { throw CocoaError(.fileNoSuchFile) }
+            try NSWorkspace.shared.unmountAndEjectDevice(at: url)
+        }
+    }
+
+    private static func isTimeMachineVolume(url: URL) -> Bool {
+        let volumeName = url.lastPathComponent.lowercased()
+        return volumeName.contains("timemachine") || volumeName.contains("time machine")
+            || volumeName.contains("time_machine")
+            || FileManager.default.fileExists(atPath: url.appendingPathComponent("Backups.backupdb").path)
+            || FileManager.default.fileExists(atPath: url.appendingPathComponent(".com.apple.timemachine").path)
     }
 }
 
@@ -383,6 +318,27 @@ struct AppInfo: Identifiable, Equatable, Hashable {
     let dateAdded: Date?
     let entitlements: [String]?
     let teamIdentifier: String?
+    var metadataPending = false
+    var fileDisplayNames: [URL: String] = [:]
+    var reviewedFiles: [URL: FileReviewIdentity] = [:]
+    var unknownSizes = Set<URL>()
+    var reviewReasons: [URL: AppFileMatch] = [:]
+    var reviewExclusions: [String] = []
+    var reviewAppRoots: [String] = []
+    var reviewSensitivity: SearchSensitivityLevel?
+    var reviewOwner: AppReviewOwner?
+
+    var targetBundle: URL {
+        AppBundleIdentity.target(for: path, wrapped: wrapped)
+    }
+
+    func displaySize<S: Sequence>(of files: S) -> String where S.Element == URL {
+        FileReviewTotal(files, sizes: fileSize, unknown: unknownSizes).text
+    }
+
+    var bundleSizeLabel: String {
+        ByteCountFormatter.string(fromByteCount: bundleSize, countStyle: .file)
+    }
 
     var totalSize: Int64 {
         return fileSize.values.reduce(0, +)
@@ -431,11 +387,14 @@ struct AppInfoMini {
     let appVersion: String
     let appIcon: NSImage?
     let system: Bool
-    let bundleSize: Int64           // Always calculated (mdls or totalSizeOnDisk)
+    let bundleSize: Int64           // Zero while the background upgrade calculates size.
     let creationDate: Date?
     let contentChangeDate: Date?
     let lastUsedDate: Date?
     let dateAdded: Date?
+
+    var wrapped = false
+    var steam = false
 
     /// Convert AppInfoMini to full AppInfo with placeholder values for expensive properties
     /// Phase 2 will populate these expensive properties in background
@@ -449,16 +408,16 @@ struct AppInfoMini {
             appBuildNumber: nil,                // Phase 2
             appIcon: self.appIcon,
             webApp: false,                      // Phase 2
-            wrapped: false,                     // Phase 2
+            wrapped: wrapped,
             system: self.system,
             arch: .empty,                       // Phase 2 (expensive)
             cask: nil,                          // Phase 2 (expensive)
-            steam: false,                       // Phase 2
+            steam: steam,
             hasSparkle: false,                  // Phase 2 (expensive)
             isAppStore: false,                  // Phase 2 (expensive)
             adamID: nil,                        // Phase 2
             autoUpdates: nil,                   // Phase 2
-            bundleSize: self.bundleSize,        // ✅ Already calculated
+            bundleSize: self.bundleSize,        // May be deferred to Phase 2
             lipoSavings: nil,                   // Phase 2
             fileSize: [:],                      // Populated when user selects app
             fileIcon: [:],                      // Populated when user selects app
@@ -467,7 +426,8 @@ struct AppInfoMini {
             lastUsedDate: self.lastUsedDate,
             dateAdded: self.dateAdded,
             entitlements: nil,                  // Phase 2 (expensive)
-            teamIdentifier: nil                 // Phase 2 (expensive)
+            teamIdentifier: nil,                // Phase 2 (expensive)
+            metadataPending: true
         )
     }
 }
@@ -487,7 +447,9 @@ extension AppInfo {
             creationDate: self.creationDate,
             contentChangeDate: self.contentChangeDate,
             lastUsedDate: self.lastUsedDate,
-            dateAdded: self.dateAdded
+            dateAdded: self.dateAdded,
+            wrapped: self.wrapped,
+            steam: self.steam
         )
     }
 
@@ -548,131 +510,6 @@ extension AppInfo {
 extension AppInfo: FuzzySearchable {
     var searchableString: String {
         return appName
-    }
-}
-
-struct ZombieFile: Identifiable, Equatable, Hashable {
-    let id: UUID
-    var fileSize: [URL: Int64]  // Logical file sizes (matches Finder)
-    var fileIcon: [URL: NSImage?]
-    var totalSize: Int64 {
-        return fileSize.values.reduce(0, +)
-    }
-
-    static let empty = ZombieFile(id: UUID(), fileSize: [:], fileIcon: [:])
-
-}
-
-struct AssociatedZombieFile: Codable {
-    let appPath: URL  // Unique identifier for the app
-    let filePath: URL  // The zombie file to be processed
-}
-
-class ZombieFileStorage {
-    static let shared = ZombieFileStorage()
-    var associatedFiles: [URL: [URL]] = [:]  // Key: App Path, Value: Zombie File URLs
-
-    // UserDefaults key for persistence
-    private let associationsKey = "settings.general.zombie.associations"
-
-    private init() {
-        loadAssociations()
-    }
-
-    // Load associations from UserDefaults
-    private func loadAssociations() {
-        if let data = UserDefaults.standard.data(forKey: associationsKey),
-            let storedAssociations = try? JSONDecoder().decode([String: [String]].self, from: data)
-        {
-
-            associatedFiles = storedAssociations.reduce(into: [URL: [URL]]()) { result, pair in
-                let appURL = URL(fileURLWithPath: pair.key)
-                let zombieURLs = pair.value.map { URL(fileURLWithPath: $0) }
-                result[appURL] = zombieURLs
-            }
-        }
-    }
-
-    // Save associations to UserDefaults
-    private func saveAssociations() {
-        let storableAssociations = associatedFiles.reduce(into: [String: [String]]()) {
-            result, pair in
-            result[pair.key.path] = pair.value.map { $0.path }
-        }
-
-        if let encoded = try? JSONEncoder().encode(storableAssociations) {
-            UserDefaults.standard.set(encoded, forKey: associationsKey)
-        }
-    }
-
-    func addAssociation(appPath: URL, zombieFilePath: URL) {
-        if associatedFiles[appPath] == nil {
-            associatedFiles[appPath] = []
-        }
-        if !associatedFiles[appPath]!.contains(zombieFilePath) {
-            associatedFiles[appPath]?.append(zombieFilePath)
-            saveAssociations()
-        }
-    }
-
-    func getAssociatedFiles(for appPath: URL) -> [URL] {
-        return associatedFiles[appPath] ?? []
-    }
-
-    func isPathAssociated(_ path: URL) -> Bool {
-        return associatedFiles.values.contains { $0.contains(path) }
-    }
-
-    func clearAssociations(for appPath: URL) {
-        associatedFiles[appPath] = nil
-        saveAssociations()
-    }
-
-    func removeAssociation(appPath: URL, zombieFilePath: URL) {
-        guard var associatedFilesList = associatedFiles[appPath] else { return }
-        associatedFilesList.removeAll { $0 == zombieFilePath }
-
-        if associatedFilesList.isEmpty {
-            associatedFiles.removeValue(forKey: appPath)  // Remove key if no files are left
-        } else {
-            associatedFiles[appPath] = associatedFilesList
-        }
-        saveAssociations()
-    }
-
-    // Clean up associations for apps that no longer exist
-    func cleanupInvalidAssociations(validAppPaths: [URL]) {
-        let currentAppPaths = Set(associatedFiles.keys)
-        let validAppPathsSet = Set(validAppPaths)
-        let invalidPaths = currentAppPaths.subtracting(validAppPathsSet)
-
-        for invalidPath in invalidPaths {
-            associatedFiles.removeValue(forKey: invalidPath)
-        }
-
-        if !invalidPaths.isEmpty {
-            saveAssociations()
-        }
-    }
-}
-
-enum Arch {
-    case arm
-    case intel
-    case universal
-    case empty
-
-    var type: String {
-        switch self {
-        case .arm:
-            return "arm"
-        case .intel:
-            return "intel"
-        case .universal:
-            return String(localized: "universal")
-        case .empty:
-            return ""
-        }
     }
 }
 
@@ -784,46 +621,8 @@ enum SortOptionList: String, CaseIterable {
     }
 }
 
-enum CurrentTabView: Int, CaseIterable {
-    case general
-    case interface
-    case folders
-    case update
-    case helper
-    case about
-
-    var title: String {
-        switch self {
-        case .general: return String(localized: "General")
-        case .interface: return String(localized: "Interface")
-        case .folders: return String(localized: "Folders")
-        case .update: return String(localized: "Update")
-        case .helper: return String(localized: "Helper")
-        case .about: return String(localized: "About")
-        }
-    }
-}
-
 enum CurrentDetailsView: Int {
     case empty
     case files
 //    case zombie
-}
-
-extension AppState {
-    // Call this when switching to view an app to ensure associated files are loaded
-    func loadAssociatedFilesForCurrentApp() {
-        guard !appInfo.isEmpty else { return }
-
-        let associatedFiles = ZombieFileStorage.shared.getAssociatedFiles(for: appInfo.path)
-
-        for zombieFile in associatedFiles {
-            if FileManager.default.fileExists(atPath: zombieFile.path) {
-                // Add to current app's tracking if not already present
-                if appInfo.fileSize[zombieFile] == nil {
-                    appInfo.fileSize[zombieFile] = 0  // Will be calculated during scan
-                }
-            }
-        }
-    }
 }

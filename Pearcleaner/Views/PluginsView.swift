@@ -1,3 +1,4 @@
+// Modified for the personal Pear Review build on 2026-12-29.
 //
 //  PluginsView.swift
 //  Pearcleaner
@@ -15,7 +16,7 @@ enum PluginSortOption: String, CaseIterable {
     case dateModified = "Date Modified"
 
     var displayName: String {
-        return self.rawValue
+        String(localized: String.LocalizationValue(rawValue))
     }
 
     var systemImage: String {
@@ -40,6 +41,7 @@ struct PluginInfo: Identifiable, Hashable, Equatable {
     let dateModified: Date
     let bundleId: String?
     let customIcon: NSImage?
+    var reviewedIdentity: FileReviewIdentity? = nil
 
     var displayName: String {
         return name
@@ -66,15 +68,24 @@ struct PluginsView: View {
     @EnvironmentObject var appState: AppState
     @EnvironmentObject var locations: Locations
     @Environment(\.colorScheme) var colorScheme
-    @ObservedObject private var consoleManager = GlobalConsoleManager.shared
     @State private var allPlugins: [PluginInfo] = []
+    @ObservedObject private var undoHistory = UndoHistoryManager.shared
+    private var busy: Bool { appState.isMovingToTrash || undoHistory.isRestoring }
+
+    private func shownIDs(_ plugins: [PluginInfo]) -> Set<String> {
+        let hidden = collapsed.wrappedValue
+        return Set(plugins.lazy.filter { !hidden.contains($0.category) }.map(\.id))
+    }
     @State private var isLoading: Bool = false
     @State private var lastRefreshDate: Date?
     @State private var searchText: String = ""
     @State private var sortOption: PluginSortOption = .name
-    @State private var selectedPlugins: Set<String> = []  // Changed to String since ID is now path
-    @State private var selectedPluginPaths: [String] = []
+    @State private var selectedPlugins: Set<String> = []
     @State private var collapsedCategories: Set<String> = []
+    @State private var collapsedMatches: Set<String> = []
+    private var collapsed: Binding<Set<String>> {
+        searchText.isEmpty ? $collapsedCategories : $collapsedMatches
+    }
     @State private var cachedSizes: [String: Int64] = [:]  // Cache for lazily calculated sizes, keyed by plugin path
     @AppStorage("settings.interface.scrollIndicators") private var scrollIndicators: Bool = false
     @AppStorage("settings.interface.animationEnabled") private var animationEnabled: Bool = true
@@ -103,7 +114,12 @@ struct PluginsView: View {
                 return first.name.localizedCaseInsensitiveCompare(second.name) == .orderedAscending
             }
         case .size:
-            filteredList = filteredList.sorted { ($0.size ?? 0) > ($1.size ?? 0) }
+            let sizes = cachedSizes
+            filteredList.sort { first, second in
+                let a = sizes[first.path] ?? first.size ?? -1
+                let b = sizes[second.path] ?? second.size ?? -1
+                return a == b ? first.name.localizedStandardCompare(second.name) == .orderedAscending : a > b
+            }
         case .dateModified:
             filteredList = filteredList.sorted { $0.dateModified > $1.dateModified }
         }
@@ -111,139 +127,42 @@ struct PluginsView: View {
         return filteredList
     }
 
-    private var groupedPlugins: [String: [PluginInfo]] {
-        Dictionary(grouping: filteredPlugins) { $0.category }
-    }
-
     var body: some View {
+        let visible = filteredPlugins
+        let groupedPlugins = Dictionary(grouping: visible, by: \.category)
         VStack(alignment: .leading, spacing: 0) {
-
-            // Search bar
-            HStack {
-                Image(systemName: "magnifyingglass")
-                    .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-
-                TextField("Search...", text: $searchText)
-                    .textFieldStyle(.plain)
-                    .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-
-                if !searchText.isEmpty {
-                    Button {
-                        searchText = ""
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                    }
-                    .buttonStyle(.plain)
+            UtilityListHeader(search: $searchText, lastRefresh: lastRefreshDate) {
+                if !visible.isEmpty {
+                    Text(visible.count == 1 ? LocalizedStringKey("1 plugin") : "\(visible.count) plugins")
+                    if isLoading { ProgressView().controlSize(.small).accessibilityLabel("Loading plugins...") }
                 }
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .foregroundStyle(ThemeColors.shared(for: colorScheme).accent)
-            .controlGroup(Capsule(style: .continuous), level: .primary)
-            .padding(.top, 5)
 
-            if isLoading && allPlugins.isEmpty {
-                VStack(alignment: .center, spacing: 10) {
-                    Spacer()
-                    ProgressView()
-                        .scaleEffect(1.5)
-                    Text("Loading plugins...")
-                        .font(.title2)
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                    Spacer()
+            if visible.isEmpty && isLoading {
+                ProgressView("Loading plugins...")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if visible.isEmpty {
+                if !searchText.isEmpty {
+                    VStack(spacing: 10) {
+                        Text("No results")
+                        if selectedPlugins.isEmpty { Button("Clear Search") { searchText = "" } }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    UtilityListEmptyState(message: "No plugins found", icon: "puzzlepiece.extension",
+                                          action: "Refresh", perform: refreshPlugins)
                 }
-                .frame(maxWidth: .infinity)
-            } else if allPlugins.isEmpty && !isLoading {
-                VStack(alignment: .center) {
-                    Spacer()
-                    Text("No plugins found")
-                        .font(.title2)
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                    Spacer()
-                }
-                .frame(maxWidth: .infinity)
             } else {
-
-                // Stats header
-                HStack {
-                    Text("\(filteredPlugins.count) plugin\(filteredPlugins.count == 1 ? "" : "s")")
-                        .font(.caption)
-                        .monospacedDigit()
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-
-                    if isLoading {
-                        Text("Loading...")
-                            .font(.caption)
-                            .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                    }
-
-                    Spacer()
-
-                    if let lastRefresh = lastRefreshDate {
-                        TimelineView(.periodic(from: lastRefresh, by: 1.0)) { _ in
-                            Text("Updated \(formatRelativeTime(lastRefresh))")
-                                .font(.caption)
-                                .monospacedDigit()
-                                .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                        }
-                    }
-                }
-                .padding(.vertical)
-
                 ScrollView {
                     LazyVStack(spacing: 12) {
                         ForEach(Array(groupedPlugins.keys.sorted()), id: \.self) { category in
                             if let categoryPlugins = groupedPlugins[category] {
                                 GroupBox {
-                                    if !collapsedCategories.contains(category) {
+                                    if !collapsed.wrappedValue.contains(category) {
                                         LazyVStack(spacing: 8) {
-                                            ForEach(categoryPlugins, id: \.id) { plugin in
-                                                if category == "Audio" {
-                                                    AudioPluginRowView(
-                                                        plugin: plugin,
-                                                        isSelected: selectedPlugins.contains(plugin.id),
-                                                        sortOption: sortOption,
-                                                        cachedSize: cachedSizes[plugin.path],
-                                                        onSizeCalculated: { size in
-                                                            cachedSizes[plugin.path] = size
-                                                        }
-                                                    ) {
-                                                        removePlugin(plugin)
-                                                    } onRefresh: {
-                                                        refreshPlugins()
-                                                    } onToggleSelection: {
-                                                        if selectedPlugins.contains(plugin.id) {
-                                                            selectedPlugins.remove(plugin.id)
-                                                            selectedPluginPaths.removeAll { $0 == plugin.path }
-                                                        } else {
-                                                            selectedPlugins.insert(plugin.id)
-                                                            selectedPluginPaths.append(plugin.path)
-                                                        }
-                                                    }
-                                                } else {
-                                                    PluginRowView(
-                                                        plugin: plugin,
-                                                        isSelected: selectedPlugins.contains(plugin.id),
-                                                        sortOption: sortOption,
-                                                        cachedSize: cachedSizes[plugin.path],
-                                                        onSizeCalculated: { size in
-                                                            cachedSizes[plugin.path] = size
-                                                        }
-                                                    ) {
-                                                        removePlugin(plugin)
-                                                    } onRefresh: {
-                                                        refreshPlugins()
-                                                    } onToggleSelection: {
-                                                        if selectedPlugins.contains(plugin.id) {
-                                                            selectedPlugins.remove(plugin.id)
-                                                            selectedPluginPaths.removeAll { $0 == plugin.path }
-                                                        } else {
-                                                            selectedPlugins.insert(plugin.id)
-                                                            selectedPluginPaths.append(plugin.path)
-                                                        }
-                                                    }
-                                                }
+                                            ForEach(categoryPlugins) { plugin in
+                                                pluginRow(plugin)
+                                                    .disabled(isLoading || busy)
                                             }
                                         }
                                     }
@@ -252,7 +171,7 @@ struct PluginsView: View {
                                     icon: iconForCategory(category),
                                     title: category,
                                     count: categoryPlugins.count,
-                                    isCollapsed: collapsedCategories.contains(category),
+                                    isCollapsed: collapsed.wrappedValue.contains(category),
                                     onToggle: { toggleCategoryCollapse(for: category) }
                                 ))
 
@@ -266,6 +185,7 @@ struct PluginsView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .padding(.horizontal, 20)
+        .onChange(of: searchText) { _ in collapsedMatches.removeAll() }
         .onAppear {
             // Start loading plugins immediately but non-blocking
             if allPlugins.isEmpty {
@@ -280,99 +200,59 @@ struct PluginsView: View {
                 await refreshPluginsAsync()
             }
         }
-        .safeAreaInset(edge: .bottom) {
+        .safeAreaInset(edge: .bottom, spacing: 0) {
             if !selectedPlugins.isEmpty {
-                HStack {
-                    Spacer()
-
-                    HStack(spacing: 10) {
-                        Button(selectedPlugins.count == filteredPlugins.count ? "Deselect All" : "Select All") {
-                            if selectedPlugins.count == filteredPlugins.count {
-                                selectedPlugins.removeAll()
-                                selectedPluginPaths.removeAll()
-                            } else {
-                                selectAllItems()
-                            }
-                        }
-                        .buttonStyle(ControlGroupButtonStyle(
-                            foregroundColor: ThemeColors.shared(for: colorScheme).accent,
-                            shape: Capsule(style: .continuous),
-                            level: .primary,
-                            skipControlGroup: true
-                        ))
-
-                        Divider().frame(height: 10)
-
-                        Button("Delete \(selectedPlugins.count) Selected") {
-                            deleteSelectedItems()
-                        }
-                        .buttonStyle(ControlGroupButtonStyle(
-                            foregroundColor: ThemeColors.shared(for: colorScheme).accent,
-                            shape: Capsule(style: .continuous),
-                            level: .primary,
-                            skipControlGroup: true
-                        ))
-                    }
-                    .controlGroup(Capsule(style: .continuous), level: .primary)
-
-                    Spacer()
+                UtilitySelectionBar(visible: shownIDs(visible), selected: $selectedPlugins, search: $searchText) {
+                    Button("Delete \(selectedPlugins.count) Selected", role: .destructive, action: deleteSelectedItems)
+                        .disabled(busy || isLoading)
                 }
-                .padding([.horizontal, .bottom])
+                .disabled(busy)
             }
         }
-        .toolbarBackground(.hidden, for: .windowToolbar)
         .toolbar {
-            TahoeToolbarItem(placement: .navigation) {
-                HStack {
-                    VStack(alignment: .leading) {
-                        Text("Plugin Manager")
-                            .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-                            .font(.title2)
-                            .fontWeight(.bold)
-                        Text("Manage third-party plugins and extensions")
-                            .font(.callout)
-                            .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                    }
-
-                }
-
-            }
-
-            ToolbarItem { Spacer() }
-
-            TahoeToolbarItem(isGroup: true) {
-                Button {
-                    withAnimation(.spring(response: 0.4, dampingFraction: 0.8)) {
-                        consoleManager.showConsole.toggle()
-                    }
-                } label: {
-                    Label("Console", systemImage: consoleManager.showConsole ? "terminal.fill" : "terminal")
-                }
-                .help("Toggle console output")
-                
+            ToolbarItemGroup(placement: .primaryAction) {
                 Menu {
-                    ForEach(PluginSortOption.allCases, id: \.self) { option in
-                        Button {
-                            sortOption = option
-                        } label: {
-                            Label(option.displayName, systemImage: option.systemImage)
+                    Picker("Sort By", selection: $sortOption) {
+                        ForEach(PluginSortOption.allCases, id: \.self) { option in
+                            Label(option.displayName, systemImage: option.systemImage).tag(option)
                         }
                     }
+                    .pickerStyle(.inline)
                 } label: {
                     Label(sortOption.displayName, systemImage: sortOption.systemImage)
                 }
                 .labelStyle(.titleAndIcon)
-                .menuIndicator(.hidden)
+                .help("Sort By")
 
                 Button {
                     refreshPlugins()
                 } label: {
-                    Label("Refresh", systemImage: "arrow.counterclockwise")
+                    Label("Refresh", systemImage: "arrow.clockwise")
                 }
-                .disabled(isLoading)
-
-
+                .help("Refresh")
+                .disabled(isLoading || busy)
             }
+            WindowPanels()
+        }
+    }
+
+    @ViewBuilder
+    private func pluginRow(_ plugin: PluginInfo) -> some View {
+        let saveSize: (Int64) -> Void = { cachedSizes[plugin.path] = $0 }
+        let remove = { removePlugin(plugin) }
+        let toggle = { toggleSelection(plugin.id) }
+        if plugin.category == "Audio" {
+            AudioPluginRowView(
+                plugin: plugin, isSelected: selectedPlugins.contains(plugin.id), sortOption: sortOption,
+                cachedSize: cachedSizes[plugin.path], onSizeCalculated: saveSize, onRemove: remove,
+                onRefresh: refreshPlugins, onToggleSelection: toggle
+            )
+        } else {
+            PluginRowView(
+                plugin: plugin, isSelected: selectedPlugins.contains(plugin.id), sortOption: sortOption,
+                cachedSize: cachedSizes[plugin.path], onSizeCalculated: saveSize, onRemove: remove,
+                onRefresh: refreshPlugins, onToggleSelection: toggle
+            )
         }
     }
 
@@ -384,15 +264,14 @@ struct PluginsView: View {
         }
     }
 
+    @MainActor
     private func refreshPluginsAsync() async {
+        guard !isLoading, !busy else { return }
         GlobalConsoleManager.shared.appendOutput("Refreshing plugins...\n", source: CurrentPage.plugins.title)
-        await MainActor.run {
-            isLoading = true
-            allPlugins = []
-            selectedPlugins = []
-            selectedPluginPaths = []
-            cachedSizes = [:]  // Clear size cache on refresh
-        }
+        isLoading = true
+        allPlugins = []
+        selectedPlugins = []
+        cachedSizes = [:]
 
         // Load plugins with incremental updates
         await loadPluginsIncremental()
@@ -423,7 +302,7 @@ struct PluginsView: View {
         }
     }
 
-    private func processCategory(category: String, paths: [String], fileManager: FileManager) async {
+    nonisolated private func processCategory(category: String, paths: [String], fileManager: FileManager) async {
         var batchBuffer: [PluginInfo] = []
         let batchSize = 20  // Update UI every 20 plugins for smooth incremental loading
 
@@ -465,7 +344,8 @@ struct PluginsView: View {
                                     size: size,
                                     dateModified: dateModified,
                                     bundleId: bundleId,
-                                    customIcon: nil
+                                    customIcon: nil,
+                                    reviewedIdentity: FileReviewIdentity(itemURL)
                                 )
                                 batchBuffer.append(plugin)
 
@@ -493,125 +373,72 @@ struct PluginsView: View {
 
         // Flush any remaining plugins in the batch buffer
         if !batchBuffer.isEmpty {
+            let remaining = batchBuffer
             await MainActor.run {
-                self.allPlugins.append(contentsOf: batchBuffer)
+                self.allPlugins.append(contentsOf: remaining)
             }
         }
 
-//        #if DEBUG
-//        // Duplicate ZoomAudioDevice.driver 599 more times for performance testing
-//        if let zoomPlugin = self.allPlugins.first(where: { $0.name == "ZoomAudioDevice.driver" && $0.category == category }) {
-//            var debugPlugins: [PluginInfo] = []
-//            for i in 1...599 {
-//                let duplicatedPlugin = PluginInfo(
-//                    name: "\(zoomPlugin.name) (Copy \(i))",
-//                    path: "\(zoomPlugin.path)_copy\(i)",  // Fake path
-//                    category: zoomPlugin.category,
-//                    isDirectory: zoomPlugin.isDirectory,
-//                    size: zoomPlugin.size,
-//                    dateModified: zoomPlugin.dateModified,
-//                    bundleId: zoomPlugin.bundleId.map { "\($0).copy\(i)" },
-//                    customIcon: zoomPlugin.customIcon
-//                )
-//                debugPlugins.append(duplicatedPlugin)
-//            }
-//
-//            // Add debug plugins in batches for smooth UI
-//            let debugBatches = debugPlugins.chunked(into: batchSize)
-//            for batch in debugBatches {
-//                await MainActor.run {
-//                    self.allPlugins.append(contentsOf: batch)
-//                }
-//            }
-//        }
-//        #endif
     }
-
 
     private func removePlugin(_ plugin: PluginInfo) {
-        Task {
-            await performPluginRemoval(plugin)
-        }
+        movePlugins([plugin.id], bulk: false)
     }
 
-    private func performPluginRemoval(_ plugin: PluginInfo) async {
-        GlobalConsoleManager.shared.appendOutput("Starting deletion of \(plugin.name)...\n", source: CurrentPage.plugins.title)
-        let success = await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                let pluginURL = URL(fileURLWithPath: plugin.path)
-                let bundleName = "\(plugin.category) Plugin - \(plugin.name)"
-                let success = FileManagerUndo.shared.deleteFiles(at: [pluginURL], bundleName: bundleName)
-                continuation.resume(returning: success)
-            }
-        }
-
-        await MainActor.run {
-            if success {
-                GlobalConsoleManager.shared.appendOutput("✓ Completed deletion of \(plugin.name)\n", source: CurrentPage.plugins.title)
-                // Remove the plugin from the local arrays
-                allPlugins.removeAll { $0.id == plugin.id }
-                selectedPlugins.remove(plugin.id)
-                selectedPluginPaths.removeAll { $0 == plugin.path }
-            } else {
-                showCustomAlert(
-                    title: "Deletion Failed",
-                    message: "Failed to delete plugin '\(plugin.name)'. The plugin may require additional permissions or may not exist.",
-                    style: .critical
-                )
-            }
-        }
-    }
-
-    private func selectAllItems() {
-        selectedPlugins = Set(filteredPlugins.map { $0.id })
-        selectedPluginPaths = filteredPlugins.map { $0.path }
+    private func toggleSelection(_ id: String) {
+        guard !busy else { return }
+        if selectedPlugins.contains(id) { selectedPlugins.remove(id) }
+        else { selectedPlugins.insert(id) }
     }
 
     private func deleteSelectedItems() {
-        let pluginsToDelete = allPlugins.filter { selectedPlugins.contains($0.id) }
-        let urlsToDelete = pluginsToDelete.map { URL(fileURLWithPath: $0.path) }
+        movePlugins(selectedPlugins, bulk: true)
+    }
 
-        Task {
-            GlobalConsoleManager.shared.appendOutput("Starting deletion of \(pluginsToDelete.count) selected plugin(s)...\n", source: CurrentPage.plugins.title)
-            let success = await withCheckedContinuation { continuation in
-                DispatchQueue.global(qos: .userInitiated).async {
-                    // Create descriptive bundle name for multiple plugins
-                    let categories = Set(pluginsToDelete.map { $0.category })
-                    let bundleName: String
-                    if categories.count == 1, let category = categories.first {
-                        bundleName = "\(category) Plugins (\(pluginsToDelete.count) items)"
-                    } else {
-                        bundleName = "Mixed Plugins (\(pluginsToDelete.count) items)"
-                    }
-                    let success = FileManagerUndo.shared.deleteFiles(at: urlsToDelete, bundleName: bundleName)
-                    continuation.resume(returning: success)
-                }
-            }
-
-            await MainActor.run {
-                if success {
-                    GlobalConsoleManager.shared.appendOutput("✓ Completed deletion of \(pluginsToDelete.count) plugin(s)\n", source: CurrentPage.plugins.title)
-                    // Remove all deleted plugins from the local arrays
-                    let deletedIds = Set(pluginsToDelete.map { $0.id })
-                    allPlugins.removeAll { deletedIds.contains($0.id) }
-                    selectedPlugins.removeAll()
-                    selectedPluginPaths.removeAll()
-                } else {
-                    showCustomAlert(
-                        title: "Deletion Failed",
-                        message: "Failed to delete some selected plugins. They may require additional permissions or may not exist.",
-                        style: .critical
-                    )
-                }
+    private func movePlugins(_ requested: Set<String>, bulk: Bool) {
+        func current() -> Bool {
+            appState.currentPage == .plugins && !isLoading && !requested.isEmpty &&
+                (!bulk || requested == selectedPlugins) && requested.isSubset(of: shownIDs(filteredPlugins))
+        }
+        guard !busy, current() else { return }
+        let rows = allPlugins.filter { requested.contains($0.id) }
+        var reviewed = [URL: FileReviewIdentity]()
+        for row in rows {
+            let url = URL(fileURLWithPath: row.path, isDirectory: row.isDirectory)
+            if let identity = row.reviewedIdentity, !identity.locked { reviewed[url] = identity }
+        }
+        guard reviewed.count == requested.count, let first = rows.first else {
+            showCustomAlert(title: String(localized: "Removal Failed"),
+                            message: String(localized: "Files changed since the scan. Refresh before removing them."),
+                            style: .warning)
+            return
+        }
+        let name = rows.count == 1 ? first.name : "\(CurrentPage.plugins.title) (\(requested.count))"
+        let targets = Set(reviewed.keys)
+        Task { @MainActor in
+            guard !busy, current() else { return }
+            appState.isMovingToTrash = true
+            defer { appState.isMovingToTrash = false }
+            let moved = await FileManagerUndo.shared.moveReviewedFiles(
+                targets, reviewed: reviewed, appName: name, stillReviewing: current)
+            let confirmed = Set(moved.map(\.path))
+            allPlugins.removeAll { confirmed.contains($0.id) }
+            selectedPlugins.subtract(confirmed)
+            let report = String(localized: "Moved \(moved.count) of \(targets.count) items to Trash.")
+            GlobalConsoleManager.shared.appendOutput(report + "\n", source: CurrentPage.plugins.title)
+            if moved != targets {
+                showCustomAlert(title: String(localized: "Removal Failed"),
+                                message: String(localized: "Couldn’t move all items to Trash. Refresh to check the list."),
+                                style: .warning)
             }
         }
     }
 
     private func toggleCategoryCollapse(for category: String) {
-        if collapsedCategories.contains(category) {
-            collapsedCategories.remove(category)
+        if collapsed.wrappedValue.contains(category) {
+            collapsed.wrappedValue.remove(category)
         } else {
-            collapsedCategories.insert(category)
+            collapsed.wrappedValue.insert(category)
         }
     }
 
@@ -661,7 +488,7 @@ struct PluginsView: View {
         return nil
     }
 
-    private func shouldIncludeFile(name: String, isDirectory: Bool, category: String) -> Bool {
+    nonisolated private func shouldIncludeFile(name: String, isDirectory: Bool, category: String) -> Bool {
         let lowercaseName = name.lowercased()
 
         switch category {
@@ -748,104 +575,47 @@ struct PluginsView: View {
 
 }
 
-// MARK: - Plugin Category Section
-
-struct PluginCategorySection: View {
-    let category: String
-    let plugins: [PluginInfo]
-    let isCollapsed: Bool
-    @Binding var selectedPlugins: Set<String>  // Changed to String since ID is now path
-    @Binding var selectedPluginPaths: [String]
-    @Binding var cachedSizes: [String: Int64]  // Add binding for cached sizes
+private struct PluginSummary: View {
+    let plugin: PluginInfo
+    let icon: String
     let sortOption: PluginSortOption
-    let onRemove: (PluginInfo) -> Void
-    let onRefresh: () -> Void
-    let onToggleCategoryCollapse: () -> Void
-    @Environment(\.colorScheme) var colorScheme
-    @AppStorage("settings.interface.animationEnabled") private var animationEnabled: Bool = true
+    let cachedSize: Int64?
+    let onSizeCalculated: (Int64) -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            // Category header
-            Button(action: onToggleCategoryCollapse) {
-                HStack {
-                    Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
-                        .font(.caption)
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                        .frame(width: 10)
-
-                    Text(category)
-                        .font(.headline)
-                        .fontWeight(.semibold)
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-
-                    Text(verbatim: "(\(plugins.count))")
-                        .font(.caption)
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-
-                    Spacer()
+        HStack(spacing: 10) {
+            Group {
+                if let image = plugin.customIcon {
+                    Image(nsImage: image).resizable().scaledToFit()
+                } else {
+                    Image(systemName: icon).font(.title3).foregroundStyle(.secondary)
                 }
-                .padding(.horizontal)
-                .padding(.vertical, 4)
             }
-            .buttonStyle(.plain)
-            .contentShape(Rectangle())
-
-            // Plugin rows
-            if !isCollapsed {
-                ForEach(plugins, id: \.id) { plugin in
-                    if category == "Audio" {
-                        AudioPluginRowView(
-                            plugin: plugin,
-                            isSelected: selectedPlugins.contains(plugin.id),
-                            sortOption: sortOption,
-                            cachedSize: cachedSizes[plugin.path],
-                            onSizeCalculated: { size in
-                                cachedSizes[plugin.path] = size
-                            }
-                        ) {
-                            onRemove(plugin)
-                        } onRefresh: {
-                            onRefresh()
-                        } onToggleSelection: {
-                            toggleSelection(for: plugin)
-                        }
-                    } else {
-                        PluginRowView(
-                            plugin: plugin,
-                            isSelected: selectedPlugins.contains(plugin.id),
-                            sortOption: sortOption,
-                            cachedSize: cachedSizes[plugin.path],
-                            onSizeCalculated: { size in
-                                cachedSizes[plugin.path] = size
-                            }
-                        ) {
-                            onRemove(plugin)
-                        } onRefresh: {
-                            onRefresh()
-                        } onToggleSelection: {
-                            toggleSelection(for: plugin)
-                        }
-                    }
+            .frame(width: 24, height: 24)
+            .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(verbatim: plugin.name).fontWeight(.medium)
+                Text(verbatim: plugin.path)
+                    .foregroundStyle(ThemeColors.metadataLabel)
+                    .help(Text(verbatim: plugin.path))
+                if let bundle = plugin.bundleId, !bundle.isEmpty {
+                    Text(verbatim: bundle)
+                        .textSelection(.enabled)
+                        .accessibilityLabel("Bundle ID:")
+                        .accessibilityValue(Text(verbatim: bundle))
                 }
-                .transition(plugins.count > 50 ? .identity : .opacity)
-
+                if sortOption == .dateModified {
+                    Text(plugin.dateModified.formatted(date: .abbreviated, time: .shortened))
+                        .foregroundStyle(ThemeColors.metadataLabel)
+                }
             }
-        }
-    }
-
-    private func toggleSelection(for plugin: PluginInfo) {
-        if selectedPlugins.contains(plugin.id) {
-            selectedPlugins.remove(plugin.id)
-            selectedPluginPaths.removeAll { $0 == plugin.path }
-        } else {
-            selectedPlugins.insert(plugin.id)
-            selectedPluginPaths.append(plugin.path)
+            .lineLimit(1)
+            .truncationMode(.middle)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            UtilityFileSize(path: plugin.path, cachedSize: cachedSize ?? plugin.size, onMeasured: onSizeCalculated)
         }
     }
 }
-
-// MARK: - Plugin Row View
 
 struct PluginRowView: View {
     let plugin: PluginInfo
@@ -856,178 +626,29 @@ struct PluginRowView: View {
     let onRemove: () -> Void
     let onRefresh: () -> Void
     let onToggleSelection: () -> Void
-    @Environment(\.colorScheme) var colorScheme
-    @State private var isPerformingAction = false
-    @State private var isHovered = false
+    @EnvironmentObject var appState: AppState
 
     var body: some View {
-        HStack(spacing: 15) {
-            // Selection checkbox - OUTSIDE the background
-            Button(action: onToggleSelection) {
-                EmptyView()
-            }
-            .buttonStyle(CircleCheckboxButtonStyle(isSelected: isSelected))
-
-            // Content with background
-            HStack(alignment: .center, spacing: 12) {
-                // Plugin icon and type indicator
-            VStack(spacing: 4) {
-                ZStack {
-                    if plugin.customIcon == nil {
-                        Circle()
-                            .fill(pluginColor.opacity(0.2))
-                            .frame(width: 32, height: 32)
-                    }
-
-                    if let customIcon = plugin.customIcon {
-                        Image(nsImage: customIcon)
-                            .resizable()
-                            .scaledToFit()
-                            .frame(width: 32, height: 32)
-                    } else {
-                        Image(systemName: pluginIcon)
-                            .font(.system(size: 14, weight: .medium))
-                            .foregroundStyle(pluginColor)
-                    }
-                }
-            }
-
-            // Plugin details
-            VStack(alignment: .leading, spacing: 4) {
-                Text(plugin.name)
-                    .font(.headline)
-                    .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-                    .lineLimit(1)
-
-                Text("Path: \(plugin.path)")
-                    .font(.caption)
-                    .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-
-                HStack {
-                    Text("Category: \(plugin.category)")
-                        .font(.caption)
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-
-                    Text(verbatim: "•")
-                        .font(.caption)
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-
-                    Text("Size: \(formatFileSize(cachedSize ?? plugin.size ?? 0))")
-                        .font(.caption)
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-
-                    Spacer()
-                }
-
-                // Bundle ID for .driver bundles
-                if let bundleId = plugin.bundleId, !bundleId.isEmpty {
-                    HStack {
-                        Text("Bundle ID:")
-                            .font(.caption)
-                            .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-
-                        Text(bundleId)
-                            .font(.caption)
-                            .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-                            .textSelection(.enabled)
-
-                        Spacer()
-                    }
-                }
-            }
-
-            Spacer()
-
-            // Action buttons
-            VStack(spacing: 6) {
-                HStack(spacing: 10) {
-                    Button("View") {
-                        openInFinder(plugin.path)
-                    }
-                    .buttonStyle(.borderless)
-                    .controlSize(.mini)
-                    .foregroundStyle(.blue)
-                    .disabled(isPerformingAction)
-                    .help("Show in Finder")
-
-                    Divider().frame(height: 10)
-
-                    Button("Delete") {
-                        onRemove()
-                    }
-                    .buttonStyle(.borderless)
-                    .controlSize(.mini)
-                    .foregroundStyle(.red)
-                    .disabled(isPerformingAction)
-                    .help("Delete plugin")
-                }
-
-                    if isPerformingAction {
-                        ProgressView()
-                            .scaleEffect(0.7)
-                    }
-                }
-            }
-            .padding()
-            .background(
-                RoundedRectangle(cornerRadius: 8)
-                    .fill(isHovered ?
-                        ThemeColors.shared(for: colorScheme).secondaryBG.opacity(0.8) :
-                        ThemeColors.shared(for: colorScheme).secondaryBG
-                    )
-            )
-            .onHover { hovering in
-                withAnimation(.easeInOut(duration: 0.2)) {
-                    isHovered = hovering
-                }
-            }
+        HStack(spacing: 12) {
+            Toggle(plugin.name, isOn: Binding(
+                get: { isSelected },
+                set: { if $0 != isSelected { onToggleSelection() } }
+            ))
+            .toggleStyle(.checkbox)
+            .labelsHidden()
+            PluginSummary(plugin: plugin, icon: pluginIcon, sortOption: sortOption,
+                          cachedSize: cachedSize, onSizeCalculated: onSizeCalculated)
+            Button("View") { openInFinder(plugin.path) }
+                .help("Show in Finder")
+            Button("Delete", role: .destructive, action: onRemove)
+                .help("Delete plugin")
         }
-        .onAppear {
-            // Lazy size calculation - only compute when row appears
-            if cachedSize == nil {
-                Task.detached(priority: .utility) {
-                    let url = URL(fileURLWithPath: plugin.path)
-                    let calculatedSize: Int64
-
-                    if plugin.isDirectory {
-                        calculatedSize = totalSizeOnDisk(for: url)
-                    } else {
-                        calculatedSize = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize.map { Int64($0) }) ?? 0
-                    }
-
-                    await MainActor.run {
-                        onSizeCalculated(calculatedSize)
-                    }
-                }
-            }
-        }
-    }
-
-    private var pluginColor: Color {
-        switch plugin.category {
-        case "Audio":
-            return .purple
-        case "PreferencePanes":
-            return .blue
-        case "QuickLook":
-            return .green
-        case "Screen Savers":
-            return .orange
-        case "Internet Plug-Ins":
-            return .red
-        case "ColorPickers":
-            return .pink
-        case "Fonts":
-            return .brown
-        case "Safari Extensions":
-            return .cyan
-        case "Widgets":
-            return .teal
-        default:
-            return .gray
-        }
+        .disabled(appState.isMovingToTrash)
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 8))
     }
 
     private var pluginIcon: String {
@@ -1055,20 +676,6 @@ struct PluginRowView: View {
         }
     }
 
-    private func formatFileSize(_ size: Int64) -> String {
-        let formatter = ByteCountFormatter()
-        formatter.allowsNonnumericFormatting = false
-        formatter.countStyle = .file
-        return formatter.string(fromByteCount: size)
-    }
-
-    private func formatDate(_ date: Date) -> String {
-        let formatter = DateFormatter()
-        formatter.dateStyle = .medium
-        formatter.timeStyle = .short
-        return formatter.string(from: date)
-    }
-
     private func openInFinder(_ path: String) {
         let url = URL(fileURLWithPath: path)
         NSWorkspace.shared.activateFileViewerSelecting([url])
@@ -1087,439 +694,251 @@ struct AudioPluginRowView: View {
     let onRemove: () -> Void
     let onRefresh: () -> Void
     let onToggleSelection: () -> Void
-    @EnvironmentObject var locations: Locations
+    @EnvironmentObject var appState: AppState
+    @ObservedObject private var settings = FolderSettingsManager.shared
+    @ObservedObject private var history = UndoHistoryManager.shared
     @Environment(\.colorScheme) var colorScheme
     @State private var isPerformingAction = false
-    @State private var isHovered = false
     @State private var isExpanded = false
     @State private var relatedFiles: [FileSearchResult] = []
     @State private var isSearching = false
-    @State private var searchEngine: FileSearchEngine?
+    @State private var searchRequest: Progress?
+    @State private var searchProblems: [FileScanIssue] = []
+    @State private var pluginIdentity: FileReviewIdentity?
+    private var busy: Bool { isPerformingAction || appState.isMovingToTrash || history.isRestoring }
     @State private var selectedRelatedFiles: Set<UUID> = []
 
     var body: some View {
-        HStack(spacing: 15) {
-            // Selection checkbox - OUTSIDE the background
-            Button(action: {
-                // When selecting/deselecting plugin, also select/deselect all related files
-                if !isSelected {
-                    // Plugin is about to be selected, select all related files
-                    selectedRelatedFiles = Set(relatedFiles.map { $0.id })
-                } else {
-                    // Plugin is about to be deselected, deselect all related files
-                    selectedRelatedFiles.removeAll()
+        HStack(spacing: 12) {
+            Toggle(plugin.name, isOn: Binding(
+                get: { isSelected },
+                set: { checked in
+                    guard checked != isSelected else { return }
+                    if !checked { selectedRelatedFiles.removeAll() }
+                    onToggleSelection()
                 }
-                onToggleSelection()
-            }) {
-                EmptyView()
-            }
-            .buttonStyle(CircleCheckboxButtonStyle(isSelected: isSelected))
+            ))
+            .toggleStyle(.checkbox)
+            .labelsHidden()
+            .disabled(busy)
 
             // Content with background
             VStack(alignment: .leading, spacing: 0) {
-                // Main plugin row
-                HStack(alignment: .center, spacing: 12) {
-                    // Plugin icon and type indicator
-                VStack(spacing: 4) {
-                    ZStack {
-                        if plugin.customIcon == nil {
-                            Circle()
-                                .fill(pluginColor.opacity(0.2))
-                                .frame(width: 32, height: 32)
-                        }
-
-                        if let customIcon = plugin.customIcon {
-                            Image(nsImage: customIcon)
-                                .resizable()
-                                .scaledToFit()
-                                .frame(width: 32, height: 32)
-                        } else {
-                            Image(systemName: pluginIcon)
-                                .font(.system(size: 14, weight: .medium))
-                                .foregroundStyle(pluginColor)
-                        }
+                HStack(spacing: 12) {
+                    PluginSummary(plugin: plugin, icon: "waveform", sortOption: sortOption,
+                                  cachedSize: cachedSize, onSizeCalculated: onSizeCalculated)
+                    if isPerformingAction { ProgressView().controlSize(.small) }
+                    Button(isExpanded ? "Close" : "Search") {
+                        withAnimation(.easeInOut(duration: 0.2)) { isExpanded.toggle() }
                     }
+                    .disabled(busy)
+                    .help(isExpanded ? "Close related files search" : "Search for related files")
+                    Button("View") { openInFinder(plugin.path) }
+                        .disabled(busy)
+                        .help("Show in Finder")
+                    Button("Delete", role: .destructive) { deletePluginAndRelatedFiles() }
+                        .disabled(busy || isSearching)
+                        .help("Delete plugin and selected related files")
                 }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
 
-                // Plugin details
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(plugin.name)
-                        .font(.headline)
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-                        .lineLimit(1)
+                // Expandable related files section
+                if isExpanded {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Divider()
+                            .padding(.horizontal)
 
-                    Text("Path: \(plugin.path)")
-                        .font(.caption)
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-
-                    HStack {
-                        Text("Category: \(plugin.category)")
-                            .font(.caption)
-                            .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-
-                        Text(verbatim: "•")
-                            .font(.caption)
-                            .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-
-                        Text("Size: \(formatFileSize(cachedSize ?? plugin.size ?? 0))")
-                            .font(.caption)
-                            .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-
-                        Spacer()
-                    }
-
-                    // Bundle ID for .driver bundles
-                    if let bundleId = plugin.bundleId, !bundleId.isEmpty {
-                        HStack {
-                            Text("Bundle ID:")
-                                .font(.caption)
-                                .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-
-                            Text(bundleId)
-                                .font(.caption)
-                                .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-                                .textSelection(.enabled)
-
-                            Spacer()
+                        if !searchProblems.isEmpty {
+                            FileScanWarning(problems: searchProblems, message: "Search incomplete")
+                                .padding(.horizontal)
                         }
-                    }
-                }
-
-                Spacer()
-
-                // Action buttons
-                if isPerformingAction {
-                    ProgressView()
-                        .scaleEffect(0.7)
-                }
-
-                Button(isExpanded ? "Close" : "Search") {
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        isExpanded.toggle()
-                    }
-                }
-                .buttonStyle(.borderless)
-                .controlSize(.mini)
-                .foregroundStyle(.blue)
-                .disabled(isPerformingAction)
-                .help(isExpanded ? "Close related files search" : "Search for related files")
-
-                
-                Button("View") {
-                    openInFinder(plugin.path)
-                }
-                .buttonStyle(.borderless)
-                .controlSize(.mini)
-                .foregroundStyle(.blue)
-                .disabled(isPerformingAction)
-                .help("Show in Finder")
-
-
-                Button("Delete") {
-                    deletePluginAndRelatedFiles()
-                }
-                .buttonStyle(.borderless)
-                .controlSize(.mini)
-                .foregroundStyle(.red)
-                .disabled(isPerformingAction)
-                .help("Delete plugin and selected related files")
-            }
-            .padding()
-
-            // Expandable related files section
-            if isExpanded {
-                VStack(alignment: .leading, spacing: 8) {
-                    Divider()
-                        .padding(.horizontal)
-
-                    if isSearching {
-                        HStack(spacing: 8) {
-                            ProgressView()
-                                .scaleEffect(0.8)
-                            Text("Searching for related files...")
-                                .font(.caption)
-                                .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                        }
-                        .padding(.horizontal)
-                        .padding(.vertical, 8)
-                    } else if relatedFiles.isEmpty {
-                        Text("No related files found")
-                            .font(.caption)
-                            .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
+                        if isSearching {
+                            HStack(spacing: 8) {
+                                ProgressView().controlSize(.small)
+                                Text("Searching for related files...")
+                                    .font(.caption)
+                                    .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
+                            }
                             .padding(.horizontal)
                             .padding(.vertical, 8)
-                    } else {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("\(relatedFiles.count) related file\(relatedFiles.count == 1 ? "" : "s") found")
+                        } else if relatedFiles.isEmpty && searchProblems.isEmpty {
+                            Text("No related files found")
                                 .font(.caption)
-                                .fontWeight(.semibold)
-                                .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
+                                .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
                                 .padding(.horizontal)
-
-                            ForEach(relatedFiles, id: \.id) { result in
-                                HStack(spacing: 8) {
-                                    // Checkbox for related file
-                                    Button(action: {
-                                        toggleRelatedFileSelection(result)
-                                    }) {
-                                        Image(systemName: selectedRelatedFiles.contains(result.id) ? "checkmark.circle.fill" : "circle")
-                                            .foregroundStyle(selectedRelatedFiles.contains(result.id) ? ThemeColors.shared(for: colorScheme).accent : ThemeColors.shared(for: colorScheme).secondaryText)
-                                            .font(.caption)
-                                    }
-                                    .buttonStyle(.plain)
-
-                                    Image(systemName: result.isDirectory ? "folder.fill" : "doc.fill")
-                                        .font(.caption)
-                                        .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                                        .frame(width: 12)
-
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(result.name)
-                                            .font(.caption)
-                                            .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-                                            .lineLimit(1)
-
-                                        Text(result.url.path)
-                                            .font(.system(size: 10))
-                                            .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                                            .lineLimit(1)
-                                            .truncationMode(.middle)
-                                    }
-
-                                    Spacer()
-
-                                    Text(formatFileSize(result.size))
-                                        .font(.system(size: 10))
-                                        .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-
-                                    Button("View") {
-                                        NSWorkspace.shared.activateFileViewerSelecting([result.url])
-                                    }
-                                    .buttonStyle(.borderless)
-                                    .controlSize(.mini)
-                                    .foregroundStyle(.blue)
-
-                                    Button("Delete") {
-                                        deleteRelatedFile(result)
-                                    }
-                                    .buttonStyle(.borderless)
-                                    .controlSize(.mini)
-                                    .foregroundStyle(.red)
-                                    .help("Delete this file")
+                                .padding(.vertical, 8)
+                        } else if !relatedFiles.isEmpty {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Group {
+                                    if relatedFiles.count == 1 { Text("1 related file") }
+                                    else { Text("\(relatedFiles.count) related files") }
                                 }
-                                .padding(.horizontal)
-                                .padding(.vertical, 4)
+                                    .font(.caption)
+                                    .fontWeight(.semibold)
+                                    .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
+                                    .padding(.horizontal)
+
+                                ForEach(relatedFiles, id: \.id) { result in
+                                    HStack(spacing: 8) {
+                                        Toggle(result.name, isOn: Binding(
+                                            get: { selectedRelatedFiles.contains(result.id) },
+                                            set: { if $0 != selectedRelatedFiles.contains(result.id) { toggleRelatedFileSelection(result) } }
+                                        ))
+                                        .toggleStyle(.checkbox)
+                                        .labelsHidden()
+                                        .disabled(busy || !result.isEditable)
+
+                                        Image(systemName: result.isDirectory ? "folder.fill" : "doc.fill")
+                                            .font(.caption)
+                                            .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
+                                            .frame(width: 12)
+
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(verbatim: result.name)
+                                                .lineLimit(1)
+                                            Text(verbatim: result.url.path)
+                                                .foregroundStyle(ThemeColors.metadataLabel)
+                                                .lineLimit(1)
+                                                .truncationMode(.middle)
+                                                .help(Text(verbatim: result.url.path))
+                                        }
+
+                                        Spacer(minLength: 8)
+
+                                        Text(result.isDirectory ? "—" : formatFileSize(result.size))
+                                            .monospacedDigit()
+                                            .foregroundStyle(ThemeColors.metadataLabel)
+
+                                        Button("View") {
+                                            NSWorkspace.shared.activateFileViewerSelecting([result.url])
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.small)
+                                        .help("Show in Finder")
+
+                                        Button("Delete", role: .destructive) {
+                                            moveRelatedFiles([result], includePlugin: false)
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.small)
+                                        .disabled(busy || !result.isEditable)
+                                        .help(result.isEditable ? String(localized: "Delete this file") : AppFileMatch.locked.explanation)
+                                    }
+                                    .padding(.horizontal)
+                                    .padding(.vertical, 4)
+                                }
                             }
+                            .padding(.vertical, 4)
                         }
-                        .padding(.vertical, 4)
-                    }
                     }
                     .transition(.opacity)
                 }
             }
-            .background(
-                RoundedRectangle(cornerRadius: 8)
-                    .fill(isHovered ?
-                        ThemeColors.shared(for: colorScheme).secondaryBG.opacity(0.8) :
-                        ThemeColors.shared(for: colorScheme).secondaryBG
-                    )
-            )
-            .onHover { hovering in
-                withAnimation(.easeInOut(duration: 0.2)) {
-                    isHovered = hovering
-                }
-            }
-        }
-        .onAppear {
-            // Lazy size calculation - only compute when row appears
-            if cachedSize == nil {
-                Task.detached(priority: .utility) {
-                    let url = URL(fileURLWithPath: plugin.path)
-                    let calculatedSize: Int64
-
-                    if plugin.isDirectory {
-                        calculatedSize = totalSizeOnDisk(for: url)
-                    } else {
-                        calculatedSize = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize.map { Int64($0) }) ?? 0
-                    }
-
-                    await MainActor.run {
-                        onSizeCalculated(calculatedSize)
-                    }
-                }
-            }
+            .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 8))
         }
         .onChange(of: isExpanded) { expanded in
-            if expanded {
-                // Always search when expanding, clear previous results
-                searchForRelatedFiles()
-            } else {
-                // Stop search if user collapses while searching
-                searchEngine?.stop()
-            }
+            if expanded { searchForRelatedFiles() } else { stopSearch() }
         }
+        .onChange(of: settings.fileFolderPathsApps) { _ in
+            if isExpanded { searchForRelatedFiles() }
+        }
+        .onChange(of: settings.folderPaths) { _ in
+            if isExpanded { searchForRelatedFiles() }
+        }
+        .onDisappear {
+            isExpanded = false
+            stopSearch()
+        }
+    }
+
+    private func stopSearch() {
+        searchRequest?.cancel()
+        searchRequest = nil
+        isSearching = false
+        selectedRelatedFiles.removeAll()
+        relatedFiles.removeAll()
+        searchProblems.removeAll()
+        pluginIdentity = nil
     }
 
     private func searchForRelatedFiles() {
-        // Extract plugin name without extension
-        let pluginName = (plugin.name as NSString).deletingPathExtension
-
-        searchEngine = FileSearchEngine()
+        stopSearch()
+        let request = Progress(totalUnitCount: -1)
+        searchRequest = request
         isSearching = true
-        relatedFiles = []
-        selectedRelatedFiles.removeAll()
-
-        // Build search filters - search for plugin name
-        let filters: [FilterType] = [.name(.contains, pluginName)]
-
-        // Lazily extract bundle ID only when search is clicked (if not already loaded)
-        var bundleIdToSearch: String? = plugin.bundleId
-        if bundleIdToSearch == nil && plugin.isDirectory && plugin.path.hasSuffix(".driver") {
-            let infoPlistPath = plugin.path + "/Contents/Info.plist"
-            if let plistData = NSDictionary(contentsOfFile: infoPlistPath) {
-                bundleIdToSearch = plistData["CFBundleIdentifier"] as? String
-            }
+        let url = URL(fileURLWithPath: plugin.path, isDirectory: plugin.isDirectory)
+        let identifier = plugin.bundleId
+        let roots = settings.folderPaths
+        let exclusions = settings.fileFolderPathsApps
+        Task { @MainActor in
+            let scan = await Task.detached(priority: .userInitiated) {
+                PluginDataScan.find(url, identifier: identifier, appRoots: roots,
+                                    exclusions: exclusions, cancellation: request)
+            }.value
+            guard searchRequest === request, !request.isCancelled, isExpanded else { return }
+            pluginIdentity = scan.plugin
+            searchProblems = scan.problems
+            relatedFiles = scan.files
+            isSearching = false
         }
-
-        // If bundle ID exists, also search for that
-        if let bundleId = bundleIdToSearch, !bundleId.isEmpty {
-            // Don't add bundle ID as a filter since we can only search for name
-            // Instead, we'll do two searches - one for plugin name, one for bundle ID
-            let bundleIdEngine = FileSearchEngine()
-
-            // Search for bundle ID
-            bundleIdEngine.search(
-                rootPaths: locations.apps.paths,
-                filters: [.name(.contains, bundleId)],
-                includeSubfolders: false,
-                includeHiddenFiles: false,
-                caseSensitive: false,
-                searchType: .filesAndFolders,
-                excludeSystemFolders: true,
-                onBatchFound: { results in
-                    DispatchQueue.main.async {
-                        // Add bundle ID results, avoiding duplicates
-                        let existingPaths = Set(self.relatedFiles.map { $0.url.path })
-                        let newResults = results.filter { !existingPaths.contains($0.url.path) }
-                        self.relatedFiles.append(contentsOf: newResults)
-                    }
-                },
-                completion: { }
-            )
-        }
-
-        // Search for plugin name across all app-related directories
-        searchEngine?.search(
-            rootPaths: locations.apps.paths,
-            filters: filters,
-            includeSubfolders: false,
-            includeHiddenFiles: false,
-            caseSensitive: false,
-            searchType: .filesAndFolders,
-            excludeSystemFolders: true,
-            onBatchFound: { results in
-                DispatchQueue.main.async {
-                    self.relatedFiles.append(contentsOf: results)
-                }
-            },
-            completion: {
-                DispatchQueue.main.async {
-                    self.isSearching = false
-                }
-            }
-        )
     }
 
     private func toggleRelatedFileSelection(_ file: FileSearchResult) {
-        if selectedRelatedFiles.contains(file.id) {
-            selectedRelatedFiles.remove(file.id)
-        } else {
-            selectedRelatedFiles.insert(file.id)
-        }
+        if selectedRelatedFiles.contains(file.id) { selectedRelatedFiles.remove(file.id) }
+        else { selectedRelatedFiles.insert(file.id) }
     }
 
     private func deletePluginAndRelatedFiles() {
-        isPerformingAction = true
+        guard !busy, !isSearching else { return }
+        guard isExpanded && !selectedRelatedFiles.isEmpty else {
+            onRemove()
+            return
+        }
+        let rows = relatedFiles.filter { selectedRelatedFiles.contains($0.id) }
+        guard rows.count == selectedRelatedFiles.count else { return }
+        moveRelatedFiles(rows, includePlugin: true)
+    }
 
-        Task {
-            // Get selected related files
-            let selectedFiles = relatedFiles.filter { selectedRelatedFiles.contains($0.id) }
-            let relatedURLs = selectedFiles.map { $0.url }
-
-            // If there are selected related files, delete them along with the plugin
-            if !relatedURLs.isEmpty {
-                let pluginURL = URL(fileURLWithPath: plugin.path)
-                let allURLs = [pluginURL] + relatedURLs
-                let bundleName = "\(plugin.category) Plugin - \(plugin.name) + \(relatedURLs.count) related file\(relatedURLs.count == 1 ? "" : "s")"
-
-                let success = await withCheckedContinuation { continuation in
-                    DispatchQueue.global(qos: .userInitiated).async {
-                        let success = FileManagerUndo.shared.deleteFiles(at: allURLs, bundleName: bundleName)
-                        continuation.resume(returning: success)
-                    }
-                }
-
-                await MainActor.run {
-                    isPerformingAction = false
-                    if success {
-                        // Clear related files and selections
-                        relatedFiles.removeAll()
-                        selectedRelatedFiles.removeAll()
-                        onRefresh()
-                    } else {
-                        showCustomAlert(
-                            title: "Deletion Failed",
-                            message: "Failed to delete plugin and related files. They may require additional permissions or may not exist.",
-                            style: .critical
-                        )
-                    }
-                }
-            } else {
-                // No related files selected, just delete the plugin
-                await MainActor.run {
-                    isPerformingAction = false
-                    onRemove()
-                }
+    private func moveRelatedFiles(_ rows: [FileSearchResult], includePlugin: Bool) {
+        guard let request = searchRequest, let pluginIdentity, !busy, !rows.isEmpty else { return }
+        let selected = selectedRelatedFiles
+        let paths = Set(rows.map(\.url))
+        var reviewed = [URL: FileReviewIdentity]()
+        for row in rows { reviewed[row.url] = row.identity }
+        guard reviewed.count == paths.count else { return }
+        if includePlugin {
+            reviewed[URL(fileURLWithPath: plugin.path, isDirectory: plugin.isDirectory)] = pluginIdentity
+        }
+        let targets = Set(reviewed.keys)
+        func valid() -> Bool {
+            isExpanded && !isSearching && searchRequest === request && selected == selectedRelatedFiles
+                && paths.isSubset(of: Set(relatedFiles.map(\.url)))
+        }
+        Task { @MainActor in
+            guard valid(), !busy else { return }
+            isPerformingAction = true
+            appState.isMovingToTrash = true
+            defer { isPerformingAction = false; appState.isMovingToTrash = false }
+            let moved = await FileManagerUndo.shared.moveReviewedFiles(
+                targets, reviewed: reviewed, appName: plugin.name, stillReviewing: valid)
+            if includePlugin && !moved.isEmpty {
+                stopSearch()
+                isExpanded = false
+                // The refresh guard waits for this move to leave its busy state.
+                Task { @MainActor in onRefresh() }
+            } else if searchRequest === request {
+                relatedFiles.removeAll { moved.contains($0.url) }
+                selectedRelatedFiles.formIntersection(relatedFiles.map(\.id))
+            }
+            if moved != targets {
+                showCustomAlert(title: String(localized: "Deletion Failed"),
+                                message: String(localized: "Couldn’t move all items to Trash. Refresh to check the list."),
+                                style: .critical)
             }
         }
-    }
-
-    private func deleteRelatedFile(_ file: FileSearchResult) {
-        Task {
-            let success = await withCheckedContinuation { continuation in
-                DispatchQueue.global(qos: .userInitiated).async {
-                    let success = FileManagerUndo.shared.deleteFiles(
-                        at: [file.url],
-                        bundleName: "Related File - \(file.name)"
-                    )
-                    continuation.resume(returning: success)
-                }
-            }
-
-            await MainActor.run {
-                if success {
-                    // Remove from arrays
-                    relatedFiles.removeAll { $0.id == file.id }
-                    selectedRelatedFiles.remove(file.id)
-                } else {
-                    showCustomAlert(
-                        title: "Deletion Failed",
-                        message: "Failed to delete '\(file.name)'. It may require additional permissions or may not exist.",
-                        style: .critical
-                    )
-                }
-            }
-        }
-    }
-
-    private var pluginColor: Color {
-        return .purple
-    }
-
-    private var pluginIcon: String {
-        return "waveform"
     }
 
     private func formatFileSize(_ size: Int64) -> String {

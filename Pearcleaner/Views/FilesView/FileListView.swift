@@ -1,3 +1,4 @@
+// Modified for the personal Pear Review build on 2026-12-29.
 //
 //  FileListView.swift
 //  Pearcleaner
@@ -14,368 +15,308 @@ enum FileListViewMode: String {
     case categorized = "Categorized"
 }
 
+struct FileMoveIssue {
+    let message: String
+    let paths: [URL]
+}
+
 struct FileListView: View {
     @AppStorage("settings.interface.scrollIndicators") private var scrollIndicators: Bool = false
-    @AppStorage("settings.general.brew") private var brew: Bool = false
     @AppStorage("settings.interface.animationEnabled") private var animationEnabled: Bool = true
     @EnvironmentObject var appState: AppState
     @Environment(\.colorScheme) var colorScheme
-    @Binding var sortedFiles: [URL]
-    @Binding var infoSidebar: Bool
-    @Binding var selectedSort: SortOptionList
-    @Binding var viewMode: FileListViewMode
-    @State private var searchText: String = ""
-    @State private var selectedFileItemsLocal: Set<URL> = []
-    @State private var memoizedFiles: [URL] = []
-    @State private var lastRefreshDate: Date?
-    @State private var collapsedCategories: Set<FileCategory> = []
+    @ObservedObject private var history = UndoHistoryManager.shared
+    @Binding var collapsed: Set<FileCategory>
+    let foldedSelection: Set<URL>
+    @Binding var searchText: String
+    let sortedFiles: [URL]
+    let viewMode: FileListViewMode
     let locations: Locations
     let windowController: WindowManager
-    let handleUninstallAction: () -> Void
-    let displaySizeTotal: String
-    let totalSelectedSize: String
-    let updateSortedFiles: () -> Void
+    let moveIssue: FileMoveIssue?
+    let refreshFiles: () -> Void
+    let handleUninstallAction: (Set<URL>) -> Void
     let removeSingleZombieAssociation: (URL) -> Void
     let removePath: (URL) -> Void
 
-
-    var filteredFiles: [URL] {
-        if searchText.isEmpty {
-            return memoizedFiles
-        } else {
-            return memoizedFiles.filter { path in
-                path.lastPathComponent.localizedCaseInsensitiveContains(searchText)
-                    || path.path.localizedCaseInsensitiveContains(searchText)
-            }
-        }
+    private var isFiltering: Bool {
+        !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    // Categorized files grouped by category
-    var categorizedFiles: [GroupedFiles] {
-        // Group files by category
-        var grouped: [FileCategory: [URL]] = [:]
-        for file in filteredFiles {
-            let category = categorizeFile(file)
-            grouped[category, default: []].append(file)
-        }
+    private func reveal(_ selection: Set<URL>) {
+        guard viewMode == .categorized, !collapsed.isEmpty else { return }
+        let bundle = appState.appInfo.targetBundle
+        collapsed.subtract(selection.map { categorizeFile($0, bundle: bundle) })
+    }
 
-        // Convert to GroupedFiles array
-        return grouped.map { category, files in
-            let totalSize = files.reduce(0) { sum, url in
-                sum + (appState.appInfo.fileSize[url] ?? 0)
-            }
-
-            let selectedCount = files.filter { selectedFileItemsLocal.contains($0) }.count
-
-            return GroupedFiles(
-                category: category,
-                files: files,
-                totalSize: totalSize,
-                isExpanded: !collapsedCategories.contains(category),
-                allSelected: selectedCount == files.count && files.count > 0,
-                someSelected: selectedCount > 0 && selectedCount < files.count
-            )
-        }
-        .sorted { $0.category.sortOrder < $1.category.sortOrder }
+    private func select(_ next: Set<URL>) {
+        reveal(next.subtracting(appState.selectedItems))
+        appState.selectedItems = next
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            if appState.appInfo.fileSize.keys.count == 0 && !appState.isBrewCleanupInProgress {
-                VStack {
-                    Spacer()
-                    Text(appState.externalMode ? "Sentinel Monitor found no other files to remove" : "There are no files to remove")
-                        .font(.title2)
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                    Spacer()
-                }
-                .frame(maxWidth: .infinity)
-            } else if appState.isBrewCleanupInProgress && appState.appInfo.fileSize.keys.count == 0 {
-                VStack {
-                    Spacer()
-                    HStack(spacing: 12) {
-                        ProgressView()
-                        Text("Running homebrew cleanup")
-                            .font(.title2)
-                            .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                    }
-                    Spacer()
-                }
-                .frame(maxWidth: .infinity)
+            if appState.appInfo.fileSize.isEmpty {
+                emptyState
             } else {
+                let review = FileReviewSelection(files: sortedFiles, query: searchText,
+                                                 selected: appState.selectedItems, names: appState.appInfo.fileDisplayNames,
+                                                 individual: Set(appState.appInfo.reviewReasons.keys),
+                                                 locked: Set(appState.appInfo.reviewReasons.compactMap { $0.value == .locked ? $0.key : nil }),
+                                                 folded: foldedSelection)
                 VStack(alignment: .leading, spacing: 0) {
-
-                    // Search bar
-                    HStack {
-                        Image(systemName: "magnifyingglass")
-                            .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-
-                        TextField("Search...", text: $searchText)
-                            .textFieldStyle(.plain)
-                            .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-
-                        if !searchText.isEmpty {
-                            Button {
-                                searchText = ""
-                            } label: {
-                                Image(systemName: "xmark.circle.fill")
-                                    .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .foregroundStyle(ThemeColors.shared(for: colorScheme).accent)
-                    .controlGroup(Capsule(style: .continuous), level: .primary)
-                    .padding(.top, 5)
-
-                    // Stats header
-                    HStack {
-                        Text("\(selectedFileItemsLocal.count)/\(filteredFiles.count) file\(filteredFiles.count == 1 ? "" : "s")")
-                            .font(.caption)
-                            .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-
-                        Spacer()
-
-                        if let lastRefresh = lastRefreshDate {
-                            TimelineView(.periodic(from: lastRefresh, by: 1.0)) { _ in
-                                Text("Updated \(formatRelativeTime(lastRefresh))")
-                                    .font(.caption)
-                                    .monospacedDigit()
-                                    .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
+                    searchField
+                    if !review.visible.isEmpty { selectionHeader(review) }
+                    if review.visible.isEmpty {
+                        VStack(spacing: 10) {
+                            Text("No matching files")
+                            if review.hiddenCount == 0 {
+                                Button("Clear Search") { searchText = "" }
                             }
                         }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        fileRows(review)
                     }
-                    .padding(.vertical)
-
-                    // File list (simple or categorized based on viewMode)
-                    ScrollView {
-                        if viewMode == .simple {
-                            // Simple flat list view
-                            LazyVStack(spacing: 0) {
-                                ForEach(Array(filteredFiles.enumerated()), id: \.element) { index, path in
-                                    VStack(spacing: 0) {
-                                        FileDetailsItem(
-                                            path: path,
-                                            removeAssociation: removeSingleZombieAssociation,
-                                            isSelected: binding(for: path)
-                                        )
-
-                                        if index < filteredFiles.count - 1 {
-                                            Divider()
-                                        }
-                                    }
-                                }
-                            }
-                            .onAppear {
-                                updateSortedFiles()
-                                updateMemoizedFiles()
-                            }
-                            .onChange(of: sortedFiles) { _ in
-                                updateMemoizedFiles()
-                            }
-                        } else {
-                            // Categorized view
-                            LazyVStack(spacing: 8) {
-                                ForEach(categorizedFiles, id: \.category) { group in
-                                    FileCategoryView(
-                                        group: group,
-                                        onToggleExpand: {
-                                            withAnimation(.easeInOut(duration: animationEnabled ? 0.2 : 0)) {
-                                                toggleCategory(group.category)
-                                            }
-                                        },
-                                        onToggleSelection: {
-                                            toggleCategorySelection(group)
-                                        },
-                                        fileItemBinding: binding(for:),
-                                        removeAssociation: removeSingleZombieAssociation
-                                    )
-
-                                    if group.category != categorizedFiles.last?.category {
-                                        Divider()
-                                            .padding(.vertical, 4)
-                                    }
-                                }
-                            }
-                            .onAppear {
-                                updateSortedFiles()
-                                updateMemoizedFiles()
-                            }
-                            .onChange(of: sortedFiles) { _ in
-                                updateMemoizedFiles()
-                            }
-                        }
-                    }
-                    .scrollIndicators(scrollIndicators ? .automatic : .never)
-                    .onAppear {
-                        if lastRefreshDate == nil {
-                            lastRefreshDate = Date()
-                        }
-                    }
-                    .onChange(of: appState.showProgress) { isShowing in
-                        // When scan completes (showProgress becomes false), update refresh date
-                        if !isShowing && appState.appInfo.fileSize.keys.count > 0 {
-                            lastRefreshDate = Date()
-                        }
-                    }
-
-                    if appState.trashError {
+                    if let moveIssue {
+                        moveWarning(moveIssue)
+                    } else if appState.trashError {
                         HStack {
+                            Label("File operation failed.", systemImage: "exclamationmark.triangle")
                             Spacer()
-                            InfoButton(
-                                text:
-                                    "A trash error has occurred, please open the debug window(⌘+D) to see what went wrong or try again",
-                                color: .orange, label: "View Error", warning: true,
-                                extraView: {
-                                    Button("View Debug Window") {
-                                        windowController.open(
-                                            with: ConsoleView(), width: 600, height: 400)
-                                    }
-                                }
-                            )
-                            .onDisappear {
-                                appState.trashError = false
+                            Button("View Log") {
+                                windowController.open(with: ConsoleView(), width: 600, height: 400)
                             }
-                            .padding(.bottom)
                         }
-
+                        .padding(.vertical, 8)
                     }
+                    selectionActions(review)
                 }
-                .opacity(infoSidebar ? 0.5 : 1)
+                .disabled(appState.isMovingToTrash)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .padding(.horizontal, 20)
-                .safeAreaInset(edge: .bottom) {
-                    if !selectedFileItemsLocal.isEmpty {
-                        HStack {
-                            Spacer()
-
-                            HStack(spacing: 10) {
-                                Button(selectedFileItemsLocal.count == filteredFiles.count ? "Deselect All" : "Select All") {
-                                    if selectedFileItemsLocal.count == filteredFiles.count {
-                                        selectedFileItemsLocal.removeAll()
-                                    } else {
-                                        selectedFileItemsLocal = Set(filteredFiles)
-                                    }
-                                    appState.selectedItems = selectedFileItemsLocal
-                                }
-                                .buttonStyle(ControlGroupButtonStyle(
-                                    foregroundColor: ThemeColors.shared(for: colorScheme).accent,
-                                    shape: Capsule(style: .continuous),
-                                    level: .primary,
-                                    skipControlGroup: true
-                                ))
-
-                                Divider().frame(height: 10)
-
-                                Button {
-                                    handleUninstallAction()
-                                } label: {
-                                    Label {
-                                        Text("Delete \(totalSelectedSize)")
-                                    } icon: {
-                                        Image(systemName: "trash")
-                                    }
-                                }
-                                .buttonStyle(ControlGroupButtonStyle(
-                                    foregroundColor: ThemeColors.shared(for: colorScheme).accent,
-                                    shape: Capsule(style: .continuous),
-                                    level: .primary,
-                                    skipControlGroup: true
-                                ))
-                            }
-                            .controlGroup(Capsule(style: .continuous), level: .primary)
-
-                            Spacer()
-                        }
-                        .padding([.horizontal, .bottom])
-                    }
-                }
             }
-
             if !appState.externalPaths.isEmpty {
-                ScrollView(.horizontal, showsIndicators: scrollIndicators) {
-                    HStack(spacing: 10) {
-                        ForEach(appState.externalPaths, id: \.self) { path in
-                            HStack(spacing: 5) {
-                                Button(path.deletingPathExtension().lastPathComponent) {
-                                    let newApp = AppInfoFetcher.getAppInfo(atPath: path)!
-                                    updateOnMain {
-                                        appState.appInfo = newApp
-                                    }
-                                    showAppInFiles(
-                                        appInfo: newApp, appState: appState, locations: locations)
-                                }
-                                .buttonStyle(.link)
-                                Button {
-                                    removePath(path)
-                                } label: {
-                                    Image(systemName: "minus.circle")
-                                }
-                                .buttonStyle(.plain)
-                            }
-                            .controlSize(.small)
-                        }
-                    }
-                }
-                .padding()
+                externalApps
             }
         }
-
     }
 
-    // Helper function to create binding for individual files
-    private func binding(for file: URL) -> Binding<Bool> {
-        Binding<Bool>(
-            get: {
-                selectedFileItemsLocal.contains(file) && filteredFiles.contains(file)
-            },
-            set: { isSelected in
-                if isSelected {
-                    if filteredFiles.contains(file) {
-                        selectedFileItemsLocal.insert(file)
+    private func moveWarning(_ issue: FileMoveIssue) -> some View {
+        HStack(alignment: .top) {
+            DisclosureGroup {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 5) {
+                        ForEach(issue.paths, id: \.self) { path in
+                            Text(verbatim: (path.path as NSString).abbreviatingWithTildeInPath)
+                                .textSelection(.enabled)
+                        }
                     }
-                } else {
-                    selectedFileItemsLocal.remove(file)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                // Sync with appState
-                appState.selectedItems = selectedFileItemsLocal
+                .frame(maxHeight: 110)
+            } label: {
+                Label(issue.message, systemImage: "exclamationmark.triangle")
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Button("Refresh", action: refreshFiles)
+        }
+        .padding(.vertical, 8)
+    }
+
+    private var emptyState: some View {
+        VStack {
+            if appState.isBrewCleanupInProgress {
+                HStack(spacing: 12) {
+                    ProgressView()
+                    Text("Uninstalling Homebrew cask…")
+                }
+            } else if !appState.fileScanIssues.isEmpty {
+                Text("No files found in the locations scanned.")
+            } else {
+                Text(appState.externalMode ? "Sentinel Monitor found no other files to remove" : "There are no files to remove")
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var searchField: some View {
+        NativeSearchField(text: $searchText, placeholder: String(localized: "Search files…"), identifier: "file-review-search")
+            .frame(maxWidth: .infinity)
+            .padding(.top, 8)
+    }
+
+    private func selectionHeader(_ review: FileReviewSelection) -> some View {
+        HStack {
+            Text("\(review.visibleSelection.count) of \(review.selectable.count) selected")
+                .monospacedDigit()
+                .foregroundStyle(ThemeColors.metadataLabel)
+            Spacer()
+            if !review.bulkSelectable.isEmpty || !review.visibleSelection.isEmpty {
+                Button {
+                    select(review.toggling())
+                } label: {
+                    if !review.allSelected && review.bulkSelectable != review.selectable {
+                        Text("Select verified")
+                    } else if !isFiltering {
+                        Text(review.allSelected ? "Deselect All" : "Select All")
+                    } else {
+                        Text(review.allSelected ? "Deselect Results" : "Select Results")
+                    }
+                }
+                .buttonStyle(.link)
+            }
+        }
+        .padding(.top, 12)
+        .padding(.bottom, 6)
+    }
+
+    @ViewBuilder
+    private func selectionActions(_ review: FileReviewSelection) -> some View {
+        if appState.isMovingToTrash {
+            HStack {
+                ProgressView().controlSize(.small)
+                if appState.isBrewCleanupInProgress {
+                    Text("Uninstalling Homebrew cask…")
+                } else {
+                    Text("Moving to Trash…")
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 12)
+        } else if history.isRestoring {
+            HStack {
+                ProgressView().controlSize(.small)
+                Text("Restoring...")
+            }
+            .padding(.vertical, 12)
+        } else if review.hiddenCount > 0 {
+            Divider()
+            HStack {
+                Label("\(review.hiddenCount) selected outside search", systemImage: "eye.slash")
+                    .fixedSize(horizontal: false, vertical: true)
+                Button("Clear Search") { searchText = "" }
+                Spacer(minLength: 0)
+            }
+            .padding(.vertical, 12)
+        } else if !review.foldedSelection.isEmpty {
+            Divider()
+            HStack {
+                Label("\(review.foldedSelection.count) selected in collapsed groups", systemImage: "eye.slash")
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+                Button("Show Selected") { reveal(review.foldedSelection) }
+            }
+            .padding(.vertical, 12)
+        } else if let targets = review.removalTargets {
+            let size = appState.appInfo.displaySize(of: targets)
+            Divider()
+            HStack(spacing: 12) {
+                Spacer()
+                Text(verbatim: size)
+                    .monospacedDigit()
+                Button(role: .destructive) {
+                    handleUninstallAction(targets)
+                } label: {
+                    Label("Move to Trash", systemImage: "trash")
+                }
+                .controlSize(.large)
+            }
+            .padding(.vertical, 10)
+        }
+    }
+
+    private func fileRows(_ review: FileReviewSelection) -> some View {
+        ScrollView {
+            if viewMode == .simple {
+                LazyVStack(spacing: 0) {
+                    ForEach(review.visible, id: \.self) { path in
+                        VStack(spacing: 0) {
+                            FileDetailsItem(path: path, removeAssociation: removeSingleZombieAssociation,
+                                            isSelected: binding(for: path))
+                            if path != review.visible.last { Divider() }
+                        }
+                    }
+                }
+            } else {
+                let groups = categorizedFiles(review)
+                LazyVStack(spacing: 8) {
+                    ForEach(groups, id: \.category) { group in
+                        FileCategoryView(
+                            group: group,
+                            onToggleExpand: {
+                                withAnimation(.easeInOut(duration: animationEnabled ? 0.2 : 0)) {
+                                    if !collapsed.insert(group.category).inserted {
+                                        collapsed.remove(group.category)
+                                    }
+                                }
+                            },
+                            onToggleSelection: { select(review.toggling(group.files)) },
+                            fileItemBinding: binding(for:),
+                            removeAssociation: removeSingleZombieAssociation
+                        )
+                        if group.category != groups.last?.category { Divider().padding(.vertical, 4) }
+                    }
+                }
+            }
+        }
+        .id(searchText)
+        .scrollIndicators(scrollIndicators ? .automatic : .never)
+    }
+
+    private func categorizedFiles(_ review: FileReviewSelection) -> [GroupedFiles] {
+        let bundle = appState.appInfo.targetBundle
+        return Dictionary(grouping: review.visible, by: { categorizeFile($0, bundle: bundle) }).map { category, files in
+            let selectable = review.selectable.intersection(files)
+            let count = review.visibleSelection.intersection(selectable).count
+            return GroupedFiles(
+                category: category, files: files,
+                isExpanded: !collapsed.contains(category),
+                selected: count, eligible: selectable.count,
+                canToggle: count > 0 || !review.bulkSelectable.isDisjoint(with: files)
+            )
+        }.sorted { $0.category.sortOrder < $1.category.sortOrder }
+    }
+
+    private func binding(for file: URL) -> Binding<Bool> {
+        Binding(
+            get: { appState.selectedItems.contains(file) },
+            set: { selected in
+                guard appState.appInfo.fileSize[file] != nil, appState.appInfo.reviewReasons[file] != .locked,
+                      FileReviewSelection.canSelect(file) else { return }
+                if selected {
+                    appState.selectedItems.insert(file)
+                } else {
+                    appState.selectedItems.remove(file)
+                }
             }
         )
     }
 
-    // Helper function to toggle category expansion
-    private func toggleCategory(_ category: FileCategory) {
-        if collapsedCategories.contains(category) {
-            collapsedCategories.remove(category)
-        } else {
-            collapsedCategories.insert(category)
-        }
-    }
-
-    // Helper function to toggle category selection
-    private func toggleCategorySelection(_ group: GroupedFiles) {
-        if group.allSelected {
-            // Deselect all files in this category
-            for file in group.files {
-                selectedFileItemsLocal.remove(file)
+    private var externalApps: some View {
+        ScrollView(.horizontal, showsIndicators: scrollIndicators) {
+            HStack(spacing: 10) {
+                ForEach(appState.externalPaths, id: \.self) { path in
+                    HStack(spacing: 5) {
+                        Button(path.deletingPathExtension().lastPathComponent) {
+                            if let app = AppInfoFetcher.getAppInfo(atPath: path) {
+                                showAppInFiles(appInfo: app, appState: appState, locations: locations)
+                            } else {
+                                removePath(path)
+                            }
+                        }
+                        .buttonStyle(.link)
+                        Button { removePath(path) } label: {
+                            Image(systemName: "minus.circle")
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Remove \(path.lastPathComponent)")
+                    }
+                    .controlSize(.small)
+                }
             }
-        } else {
-            // Select all files in this category (that are in filteredFiles)
-            let filesToSelect = group.files.filter { filteredFiles.contains($0) }
-            for file in filesToSelect {
-                selectedFileItemsLocal.insert(file)
-            }
         }
-        // Sync with appState
-        appState.selectedItems = selectedFileItemsLocal
-    }
-
-    // Helper function to update memoized files
-    private func updateMemoizedFiles() {
-        memoizedFiles = sortedFiles
-        // Sync local selection with appState
-        selectedFileItemsLocal = appState.selectedItems
+        .disabled(appState.isMovingToTrash)
+        .padding()
     }
 }

@@ -1,3 +1,4 @@
+// Modified for the personal Pear Review build on 2026-12-29.
 //
 //  Lipo.swift
 //  Pearcleaner
@@ -6,33 +7,55 @@
 //
 
 import Foundation
+import MachO.dyld.utils
 
 
-// Helper structs for Mach-O parsing
-public struct FatHeader {
-    public let magic: UInt32
-    public let numArchitectures: UInt32
-    
-    public init(magic: UInt32, numArchitectures: UInt32) {
-        self.magic = magic
-        self.numArchitectures = numArchitectures
+// Preview and execution accept only a validated pair of 64-bit slices.
+// Keep unknown formats, single-family variants and extra slices intact.
+private struct ThinningPair {
+    struct Slice {
+        let offset: UInt64
+        let size: UInt32
+    }
+    let arm: Slice
+    let intel: Slice
+    let full: UInt32
+
+    init?(_ handle: FileHandle) {
+        var info = stat()
+        guard fstat(handle.fileDescriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+              info.st_nlink == 1, let length = UInt32(exactly: info.st_size),
+              let header = try? handle.read(upToCount: 8), header.count == 8,
+              header.withUnsafeBytes({ $0.loadUnaligned(as: UInt32.self).bigEndian }) == FAT_MAGIC,
+              header.withUnsafeBytes({ $0.loadUnaligned(fromByteOffset: 4, as: UInt32.self).bigEndian }) == 2
+        else { return nil }
+
+        var slices: [cpu_type_t: Slice] = [:]
+        let status = macho_for_each_slice_in_fd(handle.fileDescriptor) { header, offset, size, _ in
+            guard size >= MemoryLayout<mach_header_64>.size, offset <= length, size <= UInt64(length) - offset,
+                  header.pointee.magic == MH_MAGIC_64,
+                  [UInt32(MH_EXECUTE), UInt32(MH_DYLIB), UInt32(MH_BUNDLE)].contains(header.pointee.filetype) else { return }
+            slices[header.pointee.cputype] = Slice(offset: offset, size: UInt32(size))
+        }
+        guard status == 0, let arm = slices[CPU_TYPE_ARM64], let intel = slices[CPU_TYPE_X86_64],
+              arm.offset + UInt64(arm.size) <= intel.offset || intel.offset + UInt64(intel.size) <= arm.offset
+        else { return nil }
+        self.arm = arm
+        self.intel = intel
+        full = length
     }
 }
 
-public struct FatArch {
-    public let cpuType: UInt32
-    public let cpuSubtype: UInt32
-    public let offset: UInt32
-    public let size: UInt32
-    public let align: UInt32
-    
-    public init(cpuType: UInt32, cpuSubtype: UInt32, offset: UInt32, size: UInt32, align: UInt32) {
-        self.cpuType = cpuType
-        self.cpuSubtype = cpuSubtype
-        self.offset = offset
-        self.size = size
-        self.align = align
+private func openBinary(_ path: String, writable: Bool = false) -> FileHandle? {
+    guard path.hasPrefix("/"), !path.contains("\0") else { return nil }
+    let fd = open(path, (writable ? O_RDWR : O_RDONLY) | O_NOFOLLOW_ANY | O_CLOEXEC | O_NONBLOCK)
+    guard fd >= 0 else { return nil }
+    var info = stat()
+    guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG else {
+        close(fd)
+        return nil
     }
+    return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
 }
 
 // Function to thin an entire app bundle with size tracking
@@ -71,8 +94,7 @@ func recursivelyThinBundle(at path: URL, dryRun: Bool = false) -> (success: Bool
         return (false, nil)
     }
 
-    var processedFiles: [String] = []
-    var skippedFiles: [String] = []
+    var changed = false
     var totalPreSize: UInt64 = 0
     var totalPostSize: UInt64 = 0
 
@@ -100,46 +122,21 @@ func recursivelyThinBundle(at path: URL, dryRun: Bool = false) -> (success: Bool
 
             for fileURL in batch {
                 autoreleasepool {
-                    if shouldThinFile(fileURL) {
-                        // Get file size before thinning
-                        if let preAttributes = try? fileManager.attributesOfItem(atPath: fileURL.path),
-                           let preSize = preAttributes[.size] as? UInt64 {
-
-                            if dryRun {
-                                // For dry run, calculate potential savings without modifying files
-                                do {
-                                    if let sizes = try getArchitectureSliceSizes(from: fileURL.path) {
-                                        totalPreSize += preSize
-#if arch(arm64)
-                                        let removedSize = UInt64(sizes.intel)
-#else
-                                        let removedSize = UInt64(sizes.arm)
-#endif
-                                        let estimatedPostSize = preSize > removedSize ? preSize - removedSize : preSize
-                                        totalPostSize += estimatedPostSize
-                                        processedFiles.append(fileURL.path)
-                                    } else {
-                                        skippedFiles.append(fileURL.path)
-                                    }
-                                } catch {
-                                    skippedFiles.append(fileURL.path)
-                                }
-                            } else {
-                                // Real thinning
-                                if thinBinaryUsingMachO(executablePath: fileURL.path) {
-                                    // Get file size after thinning
-                                    if let postAttributes = try? fileManager.attributesOfItem(atPath: fileURL.path),
-                                       let postSize = postAttributes[.size] as? UInt64 {
-                                        totalPreSize += preSize
-                                        totalPostSize += postSize
-                                    }
-                                    processedFiles.append(fileURL.path)
-                                } else {
-                                    skippedFiles.append(fileURL.path)
-                                }
-                            }
-                        } else {
-                            skippedFiles.append(fileURL.path)
+                    guard shouldThinFile(fileURL) else { return }
+                    if dryRun {
+                        guard let sizes = try? getArchitectureSliceSizes(from: fileURL.path) else { return }
+                        totalPreSize += UInt64(sizes.full)
+                        #if arch(arm64)
+                        totalPostSize += UInt64(sizes.arm)
+                        #else
+                        totalPostSize += UInt64(sizes.intel)
+                        #endif
+                    } else if let before = try? fileManager.attributesOfItem(atPath: fileURL.path)[.size] as? UInt64,
+                              thinBinaryUsingMachO(executablePath: fileURL.path) {
+                        changed = true
+                        if let after = try? fileManager.attributesOfItem(atPath: fileURL.path)[.size] as? UInt64 {
+                            totalPreSize += before
+                            totalPostSize += after
                         }
                     }
                 }
@@ -147,7 +144,9 @@ func recursivelyThinBundle(at path: URL, dryRun: Bool = false) -> (success: Bool
         }
     }
 
-    let success = processedFiles.count > 0 || (processedFiles.count == 0 && skippedFiles.count >= 0)
+    // A preview may legitimately find zero savings. An actual no-op must
+    // not be reported as success or trigger follow-up translation pruning.
+    let success = dryRun || changed
     var sizes: [String: UInt64]? = nil
 
     if totalPreSize > 0 {
@@ -212,7 +211,7 @@ public func isExecutableBinary(_ url: URL) -> Bool {
     }
 
     // For other files, check magic numbers - use FileHandle to read only 4 bytes
-    guard let fileHandle = try? FileHandle(forReadingFrom: url) else {
+    guard let fileHandle = openBinary(url.path) else {
         return false
     }
 
@@ -224,7 +223,7 @@ public func isExecutableBinary(_ url: URL) -> Bool {
         return false
     }
 
-    let magic = magicData.withUnsafeBytes { $0.load(as: UInt32.self) }
+    let magic = magicData.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self) }
     let FAT_MAGIC: UInt32 = 0xcafebabe
     let FAT_MAGIC_SWAPPED: UInt32 = 0xbebafeca // Little-endian version
     let MH_MAGIC_64: UInt32 = 0xfeedfacf
@@ -239,91 +238,32 @@ public func isExecutableBinary(_ url: URL) -> Bool {
 
 // Helper function to thin a binary using Mach-O APIs
 public func thinBinaryUsingMachO(executablePath: String) -> Bool {
-    // Determine the target architecture based on the current OS
-    var targetArch: String
-#if arch(arm64)
-    targetArch = "arm64"
-#else
-    targetArch = "x86_64"
-#endif
-
-    // Find the app bundle path by searching up the directory tree
     let executableURL = URL(fileURLWithPath: executablePath)
     let appBundlePath = findAppBundlePath(from: executableURL)
 
     return autoreleasepool {
         do {
-            // Use FileHandle instead of loading entire file into memory
-            guard let fileHandle = try? FileHandle(forReadingFrom: URL(fileURLWithPath: executablePath)) else {
-                return false
-            }
-            defer {
-                try? fileHandle.close()
-            }
-
-            // Read just the header to check if it's a fat binary
-            guard let headerData = try? fileHandle.read(upToCount: 8), headerData.count == 8 else {
-                return false
-            }
-
-            let FAT_MAGIC: UInt32 = 0xcafebabe
-            let fatHeader = headerData.withUnsafeBytes { ptr in
-                FatHeader(
-                    magic: ptr.load(fromByteOffset: 0, as: UInt32.self).bigEndian,
-                    numArchitectures: ptr.load(fromByteOffset: 4, as: UInt32.self).bigEndian
-                )
-            }
-
-            guard fatHeader.magic == FAT_MAGIC else {
-    //            printOS("Mach-O Error: Not a universal binary, skipping thinning.")
-                return false
-            }
-
-            var offset = 8
-            var foundArch: FatArch?
-
-            for _ in 0..<fatHeader.numArchitectures {
-                guard let archData = try? fileHandle.read(upToCount: 20), archData.count == 20 else {
-                    return false
-                }
-
-                let arch = archData.withUnsafeBytes { ptr in
-                    FatArch(
-                        cpuType: ptr.load(fromByteOffset: 0, as: UInt32.self).bigEndian,
-                        cpuSubtype: ptr.load(fromByteOffset: 4, as: UInt32.self).bigEndian,
-                        offset: ptr.load(fromByteOffset: 8, as: UInt32.self).bigEndian,
-                        size: ptr.load(fromByteOffset: 12, as: UInt32.self).bigEndian,
-                        align: ptr.load(fromByteOffset: 16, as: UInt32.self).bigEndian
-                    )
-                }
-
-                let cpuType = arch.cpuType
-                if (targetArch == "arm64" && cpuType == 0x100000C) || (targetArch == "x86_64" && cpuType == 0x01000007) {
-                    foundArch = arch
-                    break
-                }
-
-                offset += 20
-            }
-
-            guard let targetArchData = foundArch else {
-    //            printOS("Mach-O Error: Target architecture \(targetArch) not found in binary.")
-                return false
-            }
-
-            // Now read the entire file to extract the target slice
-            // We need to do this to get the complete architecture slice
-            try? fileHandle.seek(toOffset: 0)
-            guard let fileData = try? fileHandle.readToEnd() else {
-                return false
-            }
-
-            let extractedData = fileData.subdata(in: Int(targetArchData.offset)..<Int(targetArchData.offset + targetArchData.size))
-            try extractedData.write(to: URL(fileURLWithPath: executablePath))
+            guard let fileHandle = openBinary(executablePath, writable: true) else { return false }
+            defer { try? fileHandle.close() }
+            guard let pair = ThinningPair(fileHandle) else { return false }
+            #if arch(arm64)
+            let target = pair.arm
+            #else
+            let target = pair.intel
+            #endif
+            try fileHandle.seek(toOffset: target.offset)
+            guard let extractedData = try fileHandle.read(upToCount: Int(target.size)),
+                  extractedData.count == Int(target.size) else { return false }
+            // Keep the validated descriptor. Reopening by path here could write
+            // to a different item after a rename or symlink replacement.
+            guard try fileHandle.seekToEnd() == UInt64(pair.full) else { return false }
+            try fileHandle.seek(toOffset: 0)
+            try fileHandle.write(contentsOf: extractedData)
+            try fileHandle.truncate(atOffset: UInt64(target.size))
 
             // Update file timestamp to refresh Finder bundle size right away
             if !appBundlePath.path.isEmpty && appBundlePath.path != "/" {
-                try FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: appBundlePath.path)
+                try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: appBundlePath.path)
             }
 
             return true
@@ -337,108 +277,23 @@ public func thinBinaryUsingMachO(executablePath: String) -> Bool {
 
 // Get the size of different architecture slices in a Mach-O binary
 public func getArchitectureSliceSizes(from executablePath: String) throws -> (arm: UInt32, intel: UInt32, full: UInt32)? {
-    guard !executablePath.isEmpty else {
-        throw NSError(domain: "LipoError", code: 1, userInfo: [NSLocalizedDescriptionKey: "Empty executable path"])
-    }
-
-    return try autoreleasepool {
-        let fileURL = URL(fileURLWithPath: executablePath)
-
-        // Use FileHandle to read only necessary bytes
-        guard let fileHandle = try? FileHandle(forReadingFrom: fileURL) else {
-            throw NSError(domain: "LipoError", code: 2, userInfo: [NSLocalizedDescriptionKey: "Could not open file"])
-        }
-        defer {
-            try? fileHandle.close()
-        }
-
-        // Get file size efficiently using FileHandle
-        let fileSize = fileHandle.seekToEndOfFile()
-        let fullSize = UInt32(min(fileSize, UInt64(UInt32.max)))
-
-        // Seek back to beginning to read header
-        try fileHandle.seek(toOffset: 0)
-
-        guard let headerData = try? fileHandle.read(upToCount: 8), headerData.count >= 8 else {
-            throw NSError(domain: "LipoError", code: 3, userInfo: [NSLocalizedDescriptionKey: "File too small to contain valid header"])
-        }
-
-        let FAT_MAGIC: UInt32 = 0xcafebabe
-
-        let header = try headerData.withUnsafeBytes { ptr -> FatHeader in
-            guard ptr.count >= 8 else {
-                throw NSError(domain: "LipoError", code: 4, userInfo: [NSLocalizedDescriptionKey: "Insufficient data for header"])
-            }
-            return FatHeader(
-                magic: ptr.load(fromByteOffset: 0, as: UInt32.self).bigEndian,
-                numArchitectures: ptr.load(fromByteOffset: 4, as: UInt32.self).bigEndian
-            )
-        }
-
-        var armSize: UInt32 = 0
-        var intelSize: UInt32 = 0
-
-        if header.magic == FAT_MAGIC {
-            guard header.numArchitectures > 0 && header.numArchitectures < 100 else {
-                throw NSError(domain: "LipoError", code: 5, userInfo: [NSLocalizedDescriptionKey: "Invalid number of architectures"])
-            }
-
-            // Read all architecture headers at once (20 bytes each)
-            let archDataSize = Int(header.numArchitectures) * 20
-            guard let allArchData = try? fileHandle.read(upToCount: archDataSize),
-                  allArchData.count == archDataSize else {
-                throw NSError(domain: "LipoError", code: 6, userInfo: [NSLocalizedDescriptionKey: "Could not read architecture headers"])
-            }
-
-            var offset = 0
-            for _ in 0..<header.numArchitectures {
-                let arch = allArchData[offset..<(offset + 20)].withUnsafeBytes { ptr -> FatArch in
-                    FatArch(
-                        cpuType: ptr.load(fromByteOffset: 0, as: UInt32.self).bigEndian,
-                        cpuSubtype: ptr.load(fromByteOffset: 4, as: UInt32.self).bigEndian,
-                        offset: ptr.load(fromByteOffset: 8, as: UInt32.self).bigEndian,
-                        size: ptr.load(fromByteOffset: 12, as: UInt32.self).bigEndian,
-                        align: ptr.load(fromByteOffset: 16, as: UInt32.self).bigEndian
-                    )
-                }
-
-                if arch.cpuType == 0x100000C {
-                    armSize = arch.size
-                } else if arch.cpuType == 0x01000007 {
-                    intelSize = arch.size
-                }
-                offset += 20
-            }
-        } else {
-            // For a lipo'd binary, assume the whole file is the slice.
-            // Read bytes 4-8 to check CPU type
-            try? fileHandle.seek(toOffset: 4)
-            guard let cpuTypeData = try? fileHandle.read(upToCount: 4), cpuTypeData.count == 4 else {
-                return (arm: 0, intel: 0, full: fullSize)
-            }
-
-            let cpuType = cpuTypeData.withUnsafeBytes {
-                $0.load(as: UInt32.self).bigEndian
-            }
-            if cpuType == 0x100000C {
-                armSize = fullSize
-            } else if cpuType == 0x01000007 {
-                intelSize = fullSize
-            }
-        }
-
-        return (arm: armSize, intel: intelSize, full: fullSize)
-    }
+    guard let fileHandle = openBinary(executablePath) else { throw CocoaError(.fileReadUnknown) }
+    defer { try? fileHandle.close() }
+    guard let pair = ThinningPair(fileHandle) else { return nil }
+    return (arm: pair.arm.size, intel: pair.intel.size, full: pair.full)
 }
-
-
 
 // Get size of files (logical size - matches Finder)
 public func totalSizeOnDisk(for paths: [URL]) -> Int64 {
+    totalSizeOnDisk(for: paths, cancellation: nil)
+}
+
+func totalSizeOnDisk(for paths: [URL], cancellation: Progress?) -> Int64 {
     let fileManager = FileManager.default
     var totalFileSize: Int64 = 0
 
     for url in paths {
+        if cancellation?.isCancelled == true { return 0 }
         var isDirectory: ObjCBool = false
         if fileManager.fileExists(atPath: url.path, isDirectory: &isDirectory) {
             let keys: [URLResourceKey] = [.fileSizeKey]
@@ -447,6 +302,7 @@ public func totalSizeOnDisk(for paths: [URL]) -> Int64 {
                 //MARK: Directory Size
                 if let enumerator = fileManager.enumerator(at: url, includingPropertiesForKeys: keys, errorHandler: nil) {
                     for case let fileURL as URL in enumerator {
+                        if cancellation?.isCancelled == true { return 0 }
                         do {
                             if let size = (try? fileURL.resourceValues(forKeys: [.fileSizeKey]))?.fileSize {
                                 totalFileSize += Int64(size)

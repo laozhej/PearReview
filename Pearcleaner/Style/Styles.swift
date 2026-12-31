@@ -1,3 +1,4 @@
+// Modified for the personal Pear Review build on 2026-12-29.
 //
 //  Styles.swift
 //  Pearcleaner
@@ -585,41 +586,6 @@ extension View {
     }
 }
 
-struct TahoeToolbarItem<Content: View>: ToolbarContent {
-    var id: String? = nil
-    var placement: ToolbarItemPlacement = .automatic
-    var isGroup: Bool = false
-    @ViewBuilder let content: () -> Content
-
-    var body: some ToolbarContent {
-        if isGroup {
-            if #available(macOS 26.0, *) {
-                ToolbarItemGroup(placement: placement) { content() }
-                    .sharedBackgroundVisibility(.hidden)
-            } else {
-                ToolbarItemGroup(placement: placement) { content() }
-            }
-        } else {
-            if #available(macOS 26.0, *) {
-                if let id {
-                    ToolbarItem(id: id, placement: placement) { content() }
-                        .sharedBackgroundVisibility(.hidden)
-                } else {
-                    ToolbarItem(placement: placement) { content() }
-                        .sharedBackgroundVisibility(.hidden)
-                }
-            } else {
-                if let id {
-                    ToolbarItem(id: id, placement: placement) { content() }
-                } else {
-                    ToolbarItem(placement: placement) { content() }
-                }
-            }
-        }
-    }
-}
-
-
 struct ifGlassAvailable: ViewModifier {
     @AppStorage("settings.general.glassEffect") private var glassEffect: String = "Regular"
 
@@ -705,30 +671,13 @@ extension View {
 
 
 struct SettingsToggle: ToggleStyle {
-    @Environment(\.colorScheme) var colorScheme
-
     func makeBody(configuration: Configuration) -> some View {
-        Button {
-            configuration.isOn.toggle()
-        } label: {
-            ZStack {
-                // Background Track
-                Capsule()
-                    .fill(.tertiary.opacity(0.5))
-                    .frame(width: 40, height: 24)
-
-                // Toggle Knob
-                Circle()
-                    .fill(configuration.isOn ? ThemeColors.shared(for: colorScheme).accent : ThemeColors.shared(for: colorScheme).secondaryText)
-                    .frame(width: 18, height: 18)
-                    .offset(x: configuration.isOn ? 8 : -8)
-                    .animation(.spring(duration: 0.2), value: configuration.isOn)
-            }
-        }
-        .buttonStyle(.plain)
+        Toggle(isOn: configuration.$isOn) { configuration.label }
+            .labelsHidden()
+            .toggleStyle(.switch)
+            .controlSize(.small)
     }
 }
-
 
 // MARK: - View Extension for Conditional Modifiers
 
@@ -741,7 +690,7 @@ extension View {
 
 
 //struct HelperBadge: View {
-//    @EnvironmentObject var updater: Updater
+//    @EnvironmentObject var updater: PersonalUpdater
 //
 //    var body: some View {
 //        AlertNotification(label: String(localized:"Helper Not Installed"), icon: "key", buttonAction: {
@@ -751,144 +700,6 @@ extension View {
 //    }
 //}
 
-
-
-struct SimpleSearchStyleSidebar: TextFieldStyle {
-    @Environment(\.colorScheme) var colorScheme
-    @State private var isHovered = false
-    @FocusState private var isFocused: Bool
-    @State var menu: Bool = true
-    @State var trash: Bool = false
-    @Binding var text: String
-    @EnvironmentObject var appState: AppState
-    @EnvironmentObject var fsm: FolderSettingsManager
-    @AppStorage("settings.interface.animationEnabled") private var animationEnabled: Bool = true
-    @AppStorage("settings.general.selectedSortAppsList") var selectedSortOption: SortOption =
-        .alphabetical
-    @AppStorage("settings.interface.multiSelect") private var multiSelect: Bool = false
-    @AppStorage("settings.general.sidebarWidth") private var sidebarWidth: Double = 265
-
-    func _body(configuration: TextField<Self._Label>) -> some View {
-
-        HStack {
-            configuration
-                .font(.title3)
-                .textFieldStyle(PlainTextFieldStyle())
-
-            Spacer()
-
-            if trash && text != "" {
-                Button {
-                    text = ""
-                } label: {
-                    Image(systemName: "delete.left.fill")
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                }
-            }
-
-            if menu {
-                Menu {
-                    Section(header: Text("Sorting")) {
-                        ForEach(SortOption.allCases) { option in
-                            Button {
-                                withAnimation(
-                                    Animation.easeInOut(duration: animationEnabled ? 0.35 : 0)
-                                ) {
-                                    selectedSortOption = option
-                                }
-                            } label: {
-                                HStack {
-                                    Image(
-                                        systemName: selectedSortOption == option
-                                        ? "circle.inset.filled" : "circle")
-                                    Text(option.title)
-                                }
-                            }
-                        }
-                    }
-
-                    Section(header: Text("Layout")) {
-                        Button(action: {
-                            withAnimation(.spring(duration: animationEnabled ? 0.3 : 0)) {
-                                sidebarWidth = 265
-                            }
-                        }) {
-                            HStack {
-                                Image(systemName: sidebarWidth < 316 ? "circle.inset.filled" : "circle")
-                                Text("List View")
-                            }
-
-                        }
-
-                        Button(action: {
-                            withAnimation(.spring(duration: animationEnabled ? 0.3 : 0)) {
-                                sidebarWidth = 375
-                            }
-                        }) {
-                            HStack {
-                                Image(systemName: sidebarWidth > 316 ? "circle.inset.filled" : "circle")
-                                Text("Grid View")
-                            }
-
-                        }
-                    }
-
-                    Section(header: Text("Options")) {
-                        Button("Refresh List") {
-                            Task { @MainActor in
-                                withAnimation(Animation.easeInOut(duration: animationEnabled ? 0.35 : 0)) {
-                                    // Use default non-streaming mode for manual refresh (needs full AppInfo)
-                                    loadApps(folderPaths: fsm.folderPaths)
-                                }
-                            }
-                        }
-
-                        Button(multiSelect ? "Hide multi-select" : "Show multi-select") {
-                            withAnimation(Animation.easeInOut(duration: animationEnabled ? 0.35 : 0)) {
-                                multiSelect.toggle()
-                            }
-                        }
-                    }
-                } label: {
-                    Image(systemName: "line.3.horizontal")
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                        .padding(2)
-                        .contentShape(Rectangle())
-                }
-                .menuStyle(BorderlessButtonMenuStyle())
-                .menuIndicator(.hidden)
-                .frame(width: 16)
-            }
-
-
-        }
-        .buttonStyle(.plain)
-        .padding(.vertical, 8)
-        .padding(.horizontal, 14)
-        .controlGroup(Capsule(style: .continuous), level: .primary)
-        .onHover { hovering in
-            withAnimation(Animation.easeInOut(duration: animationEnabled ? 0.35 : 0)) {
-                self.isHovered = hovering
-                self.isFocused = true
-            }
-        }
-        .focused($isFocused)
-        .onAppear {
-            updateOnMain {
-                self.isFocused = true
-            }
-        }
-    }
-}
-
-// Hide blinking textfield caret
-extension NSTextView {
-    open override var frame: CGRect {
-        didSet {
-            insertionPointColor = NSColor(.primary.opacity(0.2))  //.clear
-        }
-    }
-}
 
 
 struct BetaBadge: View {
@@ -957,7 +768,7 @@ struct ProgressStepView: View {
 extension View {
     /// Handle file drop operations and route to deeplink manager
     func handleFileDrop(
-        updater: Updater,
+        updater: PersonalUpdater,
         fsm: FolderSettingsManager,
         appState: AppState,
         locations: Locations,
@@ -979,7 +790,7 @@ extension View {
             }
 
             dispatchGroup.notify(queue: .main) {
-                let deeplinkManager = DeeplinkManager(updater: updater, fsm: fsm)
+                let deeplinkManager = DeeplinkManager()
                 for url in droppedURLs {
                     deeplinkManager.manage(url: url, appState: appState, locations: locations)
                 }

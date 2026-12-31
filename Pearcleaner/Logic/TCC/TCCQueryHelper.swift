@@ -1,3 +1,4 @@
+// Modified for the personal Pear Review build: macOS 27 compatibility.
 //
 //  TCCQueryHelper.swift
 //  Pearcleaner
@@ -23,6 +24,9 @@ class TCCQueryHelper {
         bundleIdentifier: String,
         source: TCCPermission.PermissionSource
     ) -> Result<[TCCPermission], Error> {
+        if #available(macOS 27.0, *) {
+            return .failure(TCCError.unavailableOnCurrentOS)
+        }
 
         var db: OpaquePointer?
         var permissions: [TCCPermission] = []
@@ -108,6 +112,10 @@ class TCCQueryHelper {
     static func queryAllDatabases(
         bundleIdentifier: String
     ) async -> TCCQueryResult {
+        if #available(macOS 27.0, *) {
+            let message = TCCError.unavailableOnCurrentOS.localizedDescription
+            return TCCQueryResult(userError: message, systemError: message)
+        }
 
         var result = TCCQueryResult()
 
@@ -144,11 +152,14 @@ class TCCQueryHelper {
 
 /// Errors that can occur when querying TCC databases
 enum TCCError: LocalizedError {
+    case unavailableOnCurrentOS
     case databaseOpenFailed(String)
     case queryPreparationFailed(String)
 
     var errorDescription: String? {
         switch self {
+        case .unavailableOnCurrentOS:
+            return "macOS 27 no longer allows apps to read the privacy database. Review permissions in System Settings."
         case .databaseOpenFailed(let msg):
             return "Failed to open TCC database: \(msg)"
         case .queryPreparationFailed(let msg):

@@ -1,3 +1,4 @@
+// Modified for the personal Pear Review build on 2026-12-29.
 //
 //  AdoptionSheetView.swift
 //  Pearcleaner
@@ -28,7 +29,7 @@ struct AdoptionSheetView: View {
 
     var body: some View {
         StandardSheetView(
-            title: "Adopt \(appInfo.appName) with Homebrew",
+            title: String(localized: "Adopt \(appInfo.appName) with Homebrew"),
             width: 700,
             height: 600,
             onClose: {
@@ -42,30 +43,34 @@ struct AdoptionSheetView: View {
                         .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
                         .fixedSize(horizontal: false, vertical: true)
 
-                    // Matching casks section
-                    if isSearching {
-                        HStack {
-                            Spacer()
-                            VStack(spacing: 12) {
-                                ProgressView()
-                                    .scaleEffect(1.2)
-                                Text("Searching for matching casks...")
-                                    .font(.body)
-                                    .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
+                    if isSearching || (brewManager.allAvailableCasks.isEmpty && brewManager.isLoadingAvailablePackages) {
+                        ProgressView("Searching for matching casks...")
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else if brewManager.allAvailableCasks.isEmpty {
+                        VStack(spacing: 12) {
+                            if let issue = brewManager.availableCatalogIssue {
+                                Label(issue, systemImage: "exclamationmark.triangle")
+                            } else {
+                                Text("No packages found").foregroundStyle(.secondary)
                             }
-                            Spacer()
+                            Button("Retry") {
+                                Task {
+                                    await brewManager.loadAvailablePackages(appState: AppState.shared)
+                                    searchForMatchingCasks()
+                                }
+                            }
                         }
-                        .frame(maxHeight: .infinity)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                     } else {
                         CaskAdoptionContentView(
-                            matchingCasks: $matchingCasks,
+                            matchingCasks: matchingCasks,
                             selectedCaskToken: $selectedCaskToken,
                             manualEntry: $manualEntry,
                             manualEntryValidation: $manualEntryValidation,
                             adoptionError: $adoptionError,
-                            onManualEntryChange: validateManualEntry,
-                            limitCaskListHeight: true
+                            onManualEntryChange: validateManualEntry
                         )
+                        .disabled(isAdopting)
                     }
                 }
             },
@@ -74,10 +79,10 @@ struct AdoptionSheetView: View {
                     Button("Cancel") {
                         isPresented = false
                     }
-                    .buttonStyle(.plain)
+                    .keyboardShortcut(.cancelAction)
                     .disabled(isAdopting)
 
-                    Button(isAdopting ? "Adopting..." : "Adopt") {
+                    Button(isAdopting ? LocalizedStringKey("Adopting...") : "Adopt") {
                         performAdoption()
                     }
                     .buttonStyle(.borderedProminent)
@@ -241,115 +246,49 @@ struct AdoptionSheetView: View {
 
 struct CaskRowView: View {
     let cask: AdoptableCask
-    let isSelected: Bool
-    let onSelect: () -> Void
-    @Environment(\.colorScheme) var colorScheme
-
-    var body: some View {
-        Button(action: onSelect) {
-            HStack(alignment: .top, spacing: 12) {
-                // Radio button indicator
-                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                    .font(.system(size: 16))
-                    .foregroundStyle(isSelected ? ThemeColors.shared(for: colorScheme).accent : ThemeColors.shared(for: colorScheme).secondaryText)
-
-                VStack(alignment: .leading, spacing: 6) {
-                    // Cask name and token
-                    HStack(spacing: 8) {
-                        Text(cask.displayName)
-                            .font(.headline)
-                            .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-
-                        if cask.displayName != cask.token {
-                            Text(verbatim: "(\(cask.token))")
-                                .font(.caption)
-                                .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                        }
-                    }
-
-                    // Version info
-                    HStack(spacing: 4) {
-                        Text("Version:")
-                            .font(.caption)
-                            .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-
-                        Text(cask.version)
-                            .font(.caption)
-                            .foregroundStyle(cask.isVersionCompatible ? .green : .orange)
-
-                        if cask.autoUpdates {
-                            Text("• Auto-updates")
-                                .font(.caption)
-                                .foregroundStyle(.green)
-                        }
-//                        else if !cask.isVersionCompatible {
-//                            Text("• Version mismatch")
-//                                .font(.caption)
-//                                .foregroundStyle(.orange)
-//                        }
-                    }
-
-                    // Description
-                    if let description = cask.description {
-                        Text(description)
-                            .font(.caption)
-                            .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                            .lineLimit(2)
-                    }
-
-                    // Homepage link
-                    if let homepage = cask.homepage, let url = URL(string: homepage) {
-                        Link(destination: url) {
-                            HStack(spacing: 4) {
-                                Image(systemName: "link")
-                                    .font(.caption2)
-                                Text(homepage)
-                                    .font(.caption2)
-                                    .lineLimit(1)
-                            }
-                            .foregroundStyle(.blue)
-                        }
-                        .buttonStyle(.plain)
-                    }
-
-                    // Match confidence indicator
-                    let confidence = matchConfidence(cask.matchScore)
-                    HStack(spacing: 2) {
-                        Text(confidence.label)
-                            .font(.caption)
-                            .foregroundStyle(confidence.color)
-                        Text("match confidence")
-                            .font(.caption)
-                            .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                    }
-
-                }
-
-                Spacer()
-            }
-            .padding(12)
-            .background(
-                RoundedRectangle(cornerRadius: 8)
-                    .fill(isSelected ?
-                          ThemeColors.shared(for: colorScheme).accent.opacity(0.1) :
-                          ThemeColors.shared(for: colorScheme).secondaryBG
-                    )
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 8)
-                    .strokeBorder(isSelected ?
-                                  ThemeColors.shared(for: colorScheme).accent :
-                                  Color.clear,
-                                  lineWidth: 2
-                    )
-            )
-        }
-        .buttonStyle(.plain)
+    private var confidence: LocalizedStringKey {
+        if cask.matchScore >= 80 { return "High match confidence" }
+        if cask.matchScore >= 30 { return "Medium match confidence" }
+        return "Low match confidence"
     }
 
-    private func matchConfidence(_ score: Int) -> (label: String, color: Color) {
-        if score >= 80 { return ("High", .green) }
-        if score >= 30 { return ("Medium", .orange) }
-        return ("Low", .red)
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                Text(verbatim: cask.displayName).font(.headline)
+                if cask.displayName != cask.token {
+                    Text(verbatim: cask.token).foregroundStyle(.secondary)
+                }
+            }
+            .textSelection(.disabled)
+            HStack(spacing: 8) {
+                Text("Version \(cask.version)")
+                if cask.autoUpdates { Text("• Auto-updates") }
+            }
+            HStack(spacing: 8) {
+                Text(confidence)
+                if !cask.isVersionCompatible {
+                    Label("Version mismatch", systemImage: "exclamationmark.triangle")
+                }
+            }
+            if let description = cask.description, !description.isEmpty {
+                Text(verbatim: description)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    .help(description)
+            }
+            if let homepage = cask.homepage, let url = URL(string: homepage) {
+                Link(destination: url) {
+                    Label(homepage, systemImage: "link")
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                .buttonStyle(.borderless)
+                .help(homepage)
+            }
+        }
+        .font(.callout)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.vertical, 5)
     }
 }

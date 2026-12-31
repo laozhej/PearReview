@@ -1,3 +1,4 @@
+// Modified for the personal Pear Review build on 2026-12-29.
 //
 //  UpdateDetailView.swift
 //  Pearcleaner
@@ -6,6 +7,7 @@
 //
 
 import SwiftUI
+import WebKit
 import AlinFoundation
 
 struct UpdateDetailView: View {
@@ -25,30 +27,15 @@ struct UpdateDetailView: View {
     @State private var manualEntryValidation: AdoptableCask? = nil
     @State private var isAdopting: Bool = false
     @State private var adoptionError: String? = nil
-    @State private var isSearchingCasks: Bool = false
+    @State private var isSearchingCasks = true
+    @State private var caskAttempt = 0
     @State private var showMASWarning = false
+    @State private var loadingNotesID: UUID?
+    @ScaledMetric(relativeTo: .body) private var notesFontSize = NSFont.systemFontSize
 
     // Look up live app data from updateManager - this makes the view reactive to status changes
     private var app: UpdateableApp? {
-        updateManager.updatesBySource.values
-            .flatMap { $0 }
-            .first { $0.id == appId }
-    }
-
-    private var sourceColor: Color {
-        guard let app = app else { return .gray }
-        switch app.source {
-        case .homebrew:
-            return .green
-        case .appStore:
-            return .purple
-        case .sparkle:
-            return .orange
-        case .unsupported:
-            return .gray
-        case .current:
-            return .green
-        }
+        updateManager.updatesBySource.values.joined().first { $0.id == appId }
     }
 
     private var isNonPrimaryRegion: Bool {
@@ -107,92 +94,79 @@ struct UpdateDetailView: View {
         }
     }
 
-    @ViewBuilder
-    private func contentView(for app: UpdateableApp) -> some View {
-        VStack(alignment: .leading, spacing: 20) {
-            // Header: App icon, name, version, action buttons
-            VStack(alignment: .leading, spacing: 16) {
-                HStack(spacing: 16) {
-                    if let appIcon = app.appInfo.appIcon {
-                        Image(nsImage: appIcon)
-                            .resizable()
-                            .aspectRatio(contentMode: .fit)
-                            .frame(width: 80, height: 80)
-                            .clipShape(RoundedRectangle(cornerRadius: 16))
+    private func appIdentity(_ app: UpdateableApp) -> some View {
+        let versions = versionDescription(for: app)
+        return HStack(spacing: 12) {
+            if let icon = app.appInfo.appIcon {
+                Image(nsImage: icon)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 56, height: 56)
+                    .accessibilityHidden(true)
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Text(verbatim: app.appInfo.appName)
+                        .font(.title2.weight(.semibold))
+                        .lineLimit(2)
+                        .truncationMode(.middle)
+                        .help(Text(verbatim: app.appInfo.appName))
+                        .accessibilityAddTraits(.isHeader)
+                    if app.source == .sparkle && app.isPreRelease {
+                        Image(systemName: ifOSBelow(macOS: 14) ? "testtube.2" : "flask.fill")
+                            .accessibilityLabel("Pre-release")
+                            .help("Pre-release")
                     }
-
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack(spacing: 8) {
-                            Text(app.appInfo.appName)
-                                .font(.title)
-                                .fontWeight(.bold)
-                                .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-
-                            // Pre-release indicator (Sparkle only)
-                            if app.source == .sparkle && app.isPreRelease {
-                                if #available(macOS 14.0, *) {
-                                    Image(systemName: "flask.fill")
-                                        .font(.title3)
-                                        .foregroundStyle(.green)
-                                        .help("Pre-release")
-                                } else {
-                                    Image(systemName: "testtube.2")
-                                        .font(.title3)
-                                        .foregroundStyle(.green)
-                                        .help("Pre-release")
-                                }
-                            }
-
-                            // App Store button (App Store only)
-                            if app.source == .appStore, let appStoreURL = app.appStoreURL {
-                                Button {
-                                    openInAppStore(urlString: appStoreURL)
-                                } label: {
-                                    Image(systemName: ifOSBelow(macOS: 14) ? "cart.fill" : "storefront.fill")
-                                        .font(.title3)
-                                        .foregroundStyle(ThemeColors.shared(for: colorScheme).accent)
-                                }
-                                .buttonStyle(.plain)
-                                .help("View in App Store")
-                                .id(app.id)
-                            }
-
-                            // Unsupported indicator
-                            if app.source == .unsupported {
-                                Image(systemName: "exclamationmark.triangle.fill")
-                                    .font(.title3)
-                                    .foregroundStyle(.orange)
-                                    .help("Unsupported")
-                            }
-
-                            Spacer()
-
-                            HStack(spacing: 8) {
-                                // Status view (leading edge of button)
-                                statusView(for: app)
-
-                                // Action button (right edge)
-                                buildExpandableActionButton(for: app)
-                                    .id(app.id)
-                            }
-
+                    if app.source == .appStore, let url = app.appStoreURL {
+                        Button { openInAppStore(urlString: url) } label: {
+                            Label("View in App Store", systemImage: ifOSBelow(macOS: 14) ? "cart.fill" : "storefront.fill")
+                                .labelStyle(.iconOnly)
                         }
-
-                        // Version info with build numbers
-                        buildVersionText(for: app, colorScheme: colorScheme)
-                            .font(.title3)
-                            .help(buildNumberTooltip(for: app) ?? "")
-
-                        // Non-primary region warning
-                        if isNonPrimaryRegion, let region = app.foundInRegion {
-                            Text("Found in \(region) App Store. Open in App Store to update.")
-                                .font(.caption)
-                                .foregroundStyle(.orange)
-                        }
+                        .buttonStyle(.borderless)
+                        .help("View in App Store")
+                    }
+                    if app.source == .unsupported {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                            .accessibilityLabel("Unsupported")
+                            .help("Unsupported")
                     }
                 }
+                if !versions.isEmpty {
+                    Text(verbatim: versions)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .truncationMode(.middle)
+                        .help(Text(verbatim: versions))
+                        .textSelection(.enabled)
+                }
             }
+        }
+    }
 
+    @ViewBuilder
+    private func contentView(for app: UpdateableApp) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            let identity = appIdentity(app)
+            let action = buildExpandableActionButton(for: app).id(app.id)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) {
+                    identity
+                    Spacer(minLength: 0)
+                    action
+                }
+                VStack(alignment: .leading, spacing: 10) {
+                    identity
+                    action
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            if isNonPrimaryRegion, let region = app.foundInRegion {
+                Label("Found in \(region) App Store. Open in App Store to update.", systemImage: "globe")
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            statusView(for: app)
             Divider()
 
             // Unsupported apps: Show inline adoption view
@@ -218,66 +192,29 @@ struct UpdateDetailView: View {
             }
             // All other apps: Show normal info and release notes
             else {
-                // Release details (only for apps with updates)
-                VStack(alignment: .leading, spacing: 16) {
-
-                // Release description (HTML formatted) - scrollable section
-                // Priority 1: Fetched external notes, Priority 2: Inline description
-                if let preprocessed = processedReleaseNotes(for: app), !preprocessed.isEmpty {
+                Group {
+                    if let notes = app.fetchedReleaseNotes ?? app.releaseDescription,
+                       notes.contains(where: { !$0.isWhitespace }) {
+                        let colors = ThemeColors.shared(for: colorScheme)
                         ScrollView {
-                            // Try HTML parsing first
-                            if let htmlAttributedString = try? NSAttributedString(
-                                data: Data(preprocessed.utf8),
-                                options: [.documentType: NSAttributedString.DocumentType.html,
-                                         .characterEncoding: String.Encoding.utf8.rawValue],
-                                documentAttributes: nil
-                            ) {
-                                // Check if HTML parsing collapsed everything to one line
-                                let lineCount = htmlAttributedString.string.split(separator: "\n").count
-
-                                if lineCount == 1, let plainAttributedString = try? NSAttributedString(
-                                    data: Data(preprocessed.utf8),
-                                    options: [.documentType: NSAttributedString.DocumentType.plain,
-                                             .characterEncoding: String.Encoding.utf8.rawValue],
-                                    documentAttributes: nil
-                                ) {
-                                    // Fallback to plain text parsing to preserve formatting
-                                    let standardizedString = standardizeFont(in: plainAttributedString)
-                                    Text(standardizedString)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                        .textSelection(.enabled)
-                                } else {
-                                    // HTML parsing preserved structure, use it
-                                    let standardizedString = standardizeFont(in: htmlAttributedString)
-                                    Text(standardizedString)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                        .textSelection(.enabled)
-                                }
-                            } else {
-                                // HTML parsing failed entirely, show raw text (use original, untrimmed)
-                                let originalDescription = (app.fetchedReleaseNotes ?? app.releaseDescription) ?? ""
-                                Text(originalDescription)
-                                    .font(.body)
-                                    .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .textSelection(.enabled)
-                            }
+                            ReleaseNotesText(
+                                notes: notes, source: app.source, fontSize: notesFontSize,
+                                primaryText: colors.primaryText, accent: colors.accent
+                            )
+                            .equatable()
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .textSelection(.enabled)
                         }
-                        .scrollIndicators(scrollIndicators ? .visible : .hidden)
-                        .frame(maxHeight: .infinity)
+                        .scrollIndicators(scrollIndicators ? .automatic : .never)
+                    } else if loadingNotesID == app.id {
+                        ProgressView("Loading...")
                     } else {
-                        // No release notes found - show message
-                        VStack {
-                            Spacer()
-                            Text("No release notes were found")
-                                .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                                .font(.callout)
-                            Spacer()
-                        }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        Text("No release notes were found")
+                            .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
+                            .font(.callout)
                     }
-
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .padding(.horizontal, 5)
                 .id(app.id)
 
@@ -299,88 +236,38 @@ struct UpdateDetailView: View {
                 isPresented: $showAdoptionSheet
             )
         }
-        .onAppear {
-            loadCasksForAdoption()
-        }
-        .onChange(of: appId) { newAppId in
-            // Clear cask search state when switching apps
-            matchingCasks = []
-            selectedCaskToken = nil
-            manualEntry = ""
-            manualEntryValidation = nil
-            isAdopting = false
-            adoptionError = nil
-            isSearchingCasks = false
-
-            // Re-trigger cask search for new unsupported app
-            // Use Task to allow SwiftUI to update with new app first
-            Task {
-                // Look up the new app directly from updateManager
-                if let newApp = updateManager.updatesBySource.values
-                    .flatMap({ $0 })
-                    .first(where: { $0.id == newAppId }),
-                   newApp.source == .unsupported {
-                    await MainActor.run {
-                        searchForMatchingCasks(for: newApp)
-                    }
-                }
-            }
+        .task(id: app.id) {
+            await loadReleaseNotes(for: app)
         }
     }
 
-    @ViewBuilder
     private func metadataRow(for app: UpdateableApp) -> some View {
-        HStack(spacing: 0) {
-            // Released date
-            HStack(spacing: 0) {
-                Spacer()
-                if let date = app.releaseDate {
-                    Text(formatDate(date))
-                        .font(.subheadline)
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-                } else {
-                    Text("No Release Date")
-                        .font(.subheadline)
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-                }
-                Spacer()
+        let source = HStack(spacing: 6) {
+            Text(LocalizedStringKey(app.source.rawValue))
+            if app.isIOSApp { Text(verbatim: "(iOS)") }
+            if let date = app.releaseDate {
+                Text(verbatim: formatDate(date)).foregroundStyle(.secondary)
             }
-
-            // Source
-            HStack(spacing: 0) {
-                Spacer()
-                HStack(spacing: 4) {
-                    Text(app.source.rawValue)
-                        .font(.subheadline)
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-                    if app.isIOSApp {
-                        Text(verbatim: "(iOS)")
-                            .font(.caption)
-                            .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                    }
-                }
-                Spacer()
-            }
-
-            // Changelog
-            HStack(spacing: 0) {
-                Spacer()
-                if let link = app.releaseNotesLink, let url = URL(string: link) {
-                    Link(destination: url) {
-                        Text("View Changelog")
-                            .font(.subheadline)
-                            .foregroundStyle(.blue)
-                    }
-                    .buttonStyle(.plain)
-                } else {
-                    Text("No Changelog")
-                        .font(.subheadline)
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-                }
-                Spacer()
-            }
-            .id(app.id)
         }
+        return Group {
+            if let link = app.releaseNotesLink, let url = URL(string: link),
+               let scheme = url.scheme?.lowercased(), ["https", "http"].contains(scheme) {
+                ViewThatFits(in: .horizontal) {
+                    HStack {
+                        source
+                        Spacer(minLength: 10)
+                        Link("View Changelog", destination: url)
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
+                        source
+                        Link("View Changelog", destination: url)
+                    }
+                }
+            } else {
+                source
+            }
+        }
+        .font(.callout)
         .padding(.vertical, 5)
     }
 
@@ -388,313 +275,104 @@ struct UpdateDetailView: View {
     private func statusView(for app: UpdateableApp) -> some View {
         switch app.status {
         case .checking, .downloading, .extracting, .installing, .verifying:
-            HStack(spacing: 6) {
-                Text(statusText(for: app.status))
-                    .font(.caption)
-                    .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                CircularProgressView(
-                    progress: app.progress,
-                    size: 20,
-                    lineWidth: 5
-                )
+            let title = statusText(for: app.status)
+            if app.progress.isFinite, app.progress > 0 {
+                ProgressView(value: min(app.progress, 1)) { Text(title) } currentValueLabel: {
+                    Text(min(app.progress, 1), format: .percent.precision(.fractionLength(0)))
+                }
+            } else {
+                HStack {
+                    ProgressView().controlSize(.small)
+                    Text(title)
+                }
+                .accessibilityElement(children: .combine)
             }
         case .completed:
-            Text(statusText(for: app.status))
-                .font(.caption)
-                .foregroundStyle(.green)
-        case .failed:
-            Text(statusText(for: app.status))
-                .font(.caption)
+            Label("Update completed", systemImage: "checkmark.circle")
+        case .failed(let message):
+            Label("Operation failed: \(message)", systemImage: "exclamationmark.triangle.fill")
                 .foregroundStyle(.red)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
         case .idle:
             EmptyView()
         }
     }
 
-    @ViewBuilder
-    private func actionButton(for app: UpdateableApp) -> some View {
-        Button {
-            if app.isIOSApp, let appStoreURL = app.appStoreURL {
-                openInAppStore(urlString: appStoreURL)
-            } else if isNonPrimaryRegion, let appStoreURL = app.appStoreURL {
-                openInAppStore(urlString: appStoreURL)
+    private func buildExpandableActionButton(for app: UpdateableApp) -> ExpandableActionButton {
+        let hide = ActionButtonItem(title: "Hide") {
+            updateManager.hideApp(app, skipVersion: nil)
+        }
+        let adopt = ActionButtonItem(title: "Adopt", isDisabled: isLoadingCasks) {
+            guard !isLoadingCasks else { return }
+            if brewManager.allAvailableCasks.isEmpty {
+                isLoadingCasks = true
+                Task { @MainActor in
+                    await brewManager.loadAvailablePackages(appState: appState)
+                    isLoadingCasks = false
+                    guard self.app?.id == app.id else { return }
+                    showAdoptionSheet = true
+                }
+            } else {
+                showAdoptionSheet = true
+            }
+        }
+
+        if app.source == .current || app.source == .unsupported {
+            let canAdopt = app.source == .current && app.appInfo.cask == nil
+            return ExpandableActionButton(primaryAction: hide, secondaryActions: canAdopt ? [adopt] : [])
+        }
+
+        let openStore = app.source == .appStore || app.isIOSApp || isNonPrimaryRegion
+        let primaryAction = ActionButtonItem(
+            title: openStore ? "Update in App Store" : "Update",
+            isDisabled: app.status != .idle || updateManager.isUpdatingAll
+        ) {
+            if openStore, let url = app.appStoreURL {
+                openInAppStore(urlString: url)
+            } else if app.appInfo.isAppStore && app.source != .appStore {
+                showMASWarning = true
             } else {
                 Task { await updateManager.updateApp(app) }
             }
-        } label: {
-            Text(app.isIOSApp || isNonPrimaryRegion ? "Update in App Store" : "Update")
         }
-        .buttonStyle(.plain)
-        .padding(.horizontal, 16)
-        .padding(.vertical, 8)
-        .background(Color.green)
-        .foregroundStyle(.white)
-        .clipShape(Capsule())
-        .disabled(app.status != .idle)
-        .opacity(app.status == .idle ? 1.0 : 0.5)
+
+        var alternatives: [ActionButtonItem] = []
+        if let version = app.availableVersion {
+            let display = app.source == .homebrew ? version.stripBrewRevisionSuffix() : version
+            alternatives.append(ActionButtonItem(title: "Skip \(display)") {
+                updateManager.hideApp(app, skipVersion: version)
+            })
+        }
+        alternatives.append(hide)
+        if app.source != .homebrew && app.appInfo.cask == nil { alternatives.append(adopt) }
+        return ExpandableActionButton(primaryAction: primaryAction, secondaryActions: alternatives)
     }
 
-    private func buildExpandableActionButton(for app: UpdateableApp) -> ExpandableActionButton {
-        // Current apps: Hide (primary) + Adopt (secondary, if applicable)
-        if app.source == .current {
-            let primaryAction = ActionButtonItem(
-                title: "Hide \(app.appInfo.appName)",
-                foregroundColor: .red,
-                backgroundColor: ThemeColors.shared(for: colorScheme).secondaryBG,
-                action: {
-                    updateManager.hideApp(app, skipVersion: nil)
-                }
-            )
-
-            var secondaryActions: [ActionButtonItem] = []
-
-            // Add Adopt button for non-Homebrew current apps
-            if app.appInfo.cask == nil {
-                secondaryActions.append(ActionButtonItem(
-                    title: "Adopt",
-                    foregroundColor: ThemeColors.shared(for: colorScheme).accent,
-                    backgroundColor: ThemeColors.shared(for: colorScheme).secondaryBG,
-                    isDisabled: isLoadingCasks,
-                    action: {
-                        if brewManager.allAvailableCasks.isEmpty {
-                            isLoadingCasks = true
-                            Task {
-                                await brewManager.loadAvailablePackages(appState: appState)
-                                await MainActor.run {
-                                    isLoadingCasks = false
-                                    showAdoptionSheet = true
-                                }
-                            }
-                        } else {
-                            showAdoptionSheet = true
-                        }
-                    }
-                ))
-            }
-
-            return ExpandableActionButton(
-                primaryAction: primaryAction,
-                secondaryActions: secondaryActions
-            )
-        }
-        // Unsupported apps: Hide only (no dropdown)
-        else if app.source == .unsupported {
-            let primaryAction = ActionButtonItem(
-                title: "Hide",
-                foregroundColor: .red,
-                backgroundColor: ThemeColors.shared(for: colorScheme).primaryBG,
-                action: {
-                    updateManager.hideApp(app, skipVersion: nil)
-                }
-            )
-
-            return ExpandableActionButton(
-                primaryAction: primaryAction,
-                secondaryActions: []
-            )
-        }
-        // Apps with updates: Update (primary) + Skip + Hide + Adopt (secondary)
-        else {
-            let primaryAction = ActionButtonItem(
-                title: app.isIOSApp || isNonPrimaryRegion ? "Update in App Store" : "Update",
-                foregroundColor: .white,
-                backgroundColor: .green,
-                isDisabled: app.status != .idle,
-                action: {
-                    if app.isIOSApp, let appStoreURL = app.appStoreURL {
-                        openInAppStore(urlString: appStoreURL)
-                    } else if isNonPrimaryRegion, let appStoreURL = app.appStoreURL {
-                        openInAppStore(urlString: appStoreURL)
-                    } else if app.appInfo.isAppStore && app.source != .appStore {
-                        // Warn for ANY non-App Store update (Sparkle, Homebrew, etc.)
-                        showMASWarning = true
-                    } else {
-                        Task { await updateManager.updateApp(app) }
-                    }
-                }
-            )
-
-            var secondaryActions: [ActionButtonItem] = []
-
-            // Skip button
-            if let availableVersion = app.availableVersion {
-                let displayVersion = app.source == .homebrew ?
-                    availableVersion.stripBrewRevisionSuffix() : availableVersion
-                secondaryActions.append(ActionButtonItem(
-                    title: "Skip \(displayVersion)",
-                    foregroundColor: .orange,
-                    backgroundColor: ThemeColors.shared(for: colorScheme).secondaryBG,
-                    action: {
-                        updateManager.hideApp(app, skipVersion: availableVersion)
-                    }
-                ))
-            }
-
-            // Hide button
-            secondaryActions.append(ActionButtonItem(
-                title: "Hide",
-                foregroundColor: .red,
-                backgroundColor: ThemeColors.shared(for: colorScheme).secondaryBG,
-                action: {
-                    updateManager.hideApp(app, skipVersion: nil)
-                }
-            ))
-
-            // Adopt button for non-Homebrew apps
-            if app.source != .homebrew && app.appInfo.cask == nil {
-                secondaryActions.append(ActionButtonItem(
-                    title: "Adopt",
-                    foregroundColor: ThemeColors.shared(for: colorScheme).accent,
-                    backgroundColor: ThemeColors.shared(for: colorScheme).secondaryBG,
-                    isDisabled: isLoadingCasks,
-                    action: {
-                        if brewManager.allAvailableCasks.isEmpty {
-                            isLoadingCasks = true
-                            Task {
-                                await brewManager.loadAvailablePackages(appState: appState)
-                                await MainActor.run {
-                                    isLoadingCasks = false
-                                    showAdoptionSheet = true
-                                }
-                            }
-                        } else {
-                            showAdoptionSheet = true
-                        }
-                    }
-                ))
-            }
-
-            return ExpandableActionButton(
-                primaryAction: primaryAction,
-                secondaryActions: secondaryActions
-            )
-        }
-    }
-
-    private func statusText(for status: UpdateStatus) -> String {
+    private func statusText(for status: UpdateStatus) -> LocalizedStringKey {
         switch status {
-        case .idle:
-            return ""
-        case .checking:
-            return "Checking..."
-        case .downloading:
-            return "Downloading..."
-        case .extracting:
-            return "Extracting..."
-        case .installing:
-            return "Installing..."
-        case .verifying:
-            return "Verifying installation..."
-        case .completed:
-            return "Completed"
-        case .failed(let message):
-            return "Failed: \(message)"
+        case .checking: return "Checking..."
+        case .downloading: return "Downloading..."
+        case .extracting: return "Extracting..."
+        case .installing: return "Installing..."
+        case .verifying: return "Verifying installation..."
+        default: return "Updating..."
         }
     }
 
-    private func buildVersionText(for app: UpdateableApp, colorScheme: ColorScheme) -> Text {
-        // Current apps: Show only installed version (no arrow)
-        if app.source == .current {
-            if app.source == .sparkle, let installedBuild = app.appInfo.appBuildNumber {
-                let displayBuild = installedBuild.count > 5 ? String(installedBuild.prefix(5)) + "..." : installedBuild
-                return Text(verbatim: "\(app.appInfo.appVersion) (\(displayBuild))")
-            }
-            return Text(verbatim: app.appInfo.appVersion)
+    private func versionDescription(for app: UpdateableApp) -> String {
+        func version(_ raw: String, build: String?) -> String {
+            if app.source == .homebrew { return raw.stripBrewRevisionSuffix() }
+            guard app.source == .sparkle, let build, !build.isEmpty else { return raw }
+            return raw.isEmpty ? build : "\(raw) (\(build))"
         }
-
-        guard let availableVersion = app.availableVersion else {
-            if app.source == .sparkle, let installedBuild = app.appInfo.appBuildNumber {
-                let displayBuild = installedBuild.count > 5 ? String(installedBuild.prefix(5)) + "..." : installedBuild
-                return Text(verbatim: "\(app.appInfo.appVersion) (\(displayBuild))")
-            }
-            return Text(verbatim: app.appInfo.appVersion)
-        }
-
-        let displayInstalledVersion = app.source == .homebrew ?
-            app.appInfo.appVersion.stripBrewRevisionSuffix() : app.appInfo.appVersion
-        let displayAvailableVersion = app.source == .homebrew ?
-            availableVersion.stripBrewRevisionSuffix() : availableVersion
-
-        // Full version display with build numbers for detail view
-        if app.source == .sparkle {
-            let installedBuild = app.appInfo.appBuildNumber
-            let availableBuild = app.availableBuildNumber
-
-            // Truncate build numbers to 6 characters
-            let displayInstalledBuild = installedBuild.map { $0.count > 6 ? String($0.prefix(6)) + "..." : $0 }
-            let displayAvailableBuild = availableBuild.map { $0.count > 6 ? String($0.prefix(6)) + "..." : $0 }
-
-            if !displayInstalledVersion.isEmpty && !displayAvailableVersion.isEmpty &&
-               displayInstalledVersion == displayAvailableVersion {
-                var result = Text(verbatim: displayInstalledVersion).foregroundColor(.orange)
-                if let build = displayInstalledBuild {
-                    result = result + Text(verbatim: " (\(build))").foregroundColor(ThemeColors.shared(for: colorScheme).secondaryText)
-                }
-                result = result + Text(verbatim: " → ")
-                result = result + Text(verbatim: displayAvailableVersion).foregroundColor(.green)
-                result = result + Text(verbatim: " (")
-                if let build = displayAvailableBuild {
-                    result = result + Text(build).foregroundColor(ThemeColors.shared(for: colorScheme).secondaryText)
-                }
-                result = result + Text(verbatim: ")")
-                return result
-            } else if displayAvailableVersion.isEmpty, let availableBuild = displayAvailableBuild {
-                var result = Text(verbatim: displayInstalledVersion).foregroundColor(.orange)
-                if let build = displayInstalledBuild {
-                    result = result + Text(verbatim: " (\(build))").foregroundColor(ThemeColors.shared(for: colorScheme).secondaryText)
-                }
-                result = result + Text(verbatim: " → build ")
-                result = result + Text(availableBuild).foregroundColor(.green)
-                return result
-            } else {
-                var result = Text(verbatim: displayInstalledVersion).foregroundColor(.orange)
-                if let build = displayInstalledBuild {
-                    result = result + Text(verbatim: " (\(build))").foregroundColor(ThemeColors.shared(for: colorScheme).secondaryText)
-                }
-                result = result + Text(verbatim: " → ")
-                result = result + Text(verbatim: displayAvailableVersion).foregroundColor(.green)
-                if let build = displayAvailableBuild {
-                    result = result + Text(verbatim: " (\(build))").foregroundColor(ThemeColors.shared(for: colorScheme).secondaryText)
-                }
-                return result
-            }
-        } else {
-            var result = Text(verbatim: displayInstalledVersion).foregroundColor(.orange)
-            result = result + Text(verbatim: " → ")
-            result = result + Text(verbatim: displayAvailableVersion).foregroundColor(.green)
-            return result
-        }
+        let installed = version(app.appInfo.appVersion, build: app.appInfo.appBuildNumber)
+        guard app.source != .current, let available = app.availableVersion else { return installed }
+        let update = version(available, build: app.availableBuildNumber)
+        return [installed, update].filter { !$0.isEmpty }.joined(separator: " → ")
     }
 
-    private func buildNumberTooltip(for app: UpdateableApp) -> String? {
-        let installedBuild = app.appInfo.appBuildNumber
-        let availableBuild = app.availableBuildNumber
-
-        // Only show tooltip if at least one build number exists and is > 6 chars
-        guard (installedBuild?.count ?? 0) > 6 || (availableBuild?.count ?? 0) > 6 else {
-            return nil
-        }
-
-        if app.source == .current {
-            if let build = installedBuild {
-                return "Build: \(build)"
-            }
-        } else {
-            // Apps with updates
-            var parts: [String] = []
-            if let installed = installedBuild {
-                parts.append("Installed: \(installed)")
-            }
-            if let available = availableBuild {
-                parts.append("Available: \(available)")
-            }
-            return parts.joined(separator: " → ")
-        }
-
-        return nil
-    }
-
-    private func preprocessChangelogText(_ text: String) -> String {
+    private static func preprocessChangelogText(_ text: String) -> String {
         let lines = text.components(separatedBy: .newlines)
         var processed: [String] = []
         var currentLine = ""
@@ -746,7 +424,7 @@ struct UpdateDetailView: View {
         return processed.joined(separator: "\n")
     }
 
-    private func preprocessHTML(_ html: String) -> String {
+    private static func preprocessHTML(_ html: String) -> String {
         var cleaned = html
 
         // Remove leading/trailing whitespace and newlines from the entire HTML
@@ -784,14 +462,6 @@ struct UpdateDetailView: View {
         cleaned = cleaned.replacingOccurrences(of: #"\s*</ol>\s*"#, with: "</ol>", options: .regularExpression)
 
         return cleaned
-    }
-
-    private func formattedReleaseDescription(_ description: String, for app: UpdateableApp) -> String {
-        if app.source == .appStore {
-            return description.replacingOccurrences(of: "\n", with: "<br>")
-        } else {
-            return description
-        }
     }
 
     private func formatDate(_ dateString: String) -> String {
@@ -870,14 +540,16 @@ struct UpdateDetailView: View {
         return dateString
     }
 
-    private func standardizeFont(in nsAttributedString: NSAttributedString) -> AttributedString {
+    private static func standardizeFont(
+        in nsAttributedString: NSAttributedString, fontSize: CGFloat, primaryText: Color, accent: Color
+    ) -> AttributedString {
         let mutableString = NSMutableAttributedString(attributedString: nsAttributedString)
         let textRange = NSRange(location: 0, length: mutableString.length)
-        let systemFont = NSFont.systemFont(ofSize: NSFont.systemFontSize)
+        let systemFont = NSFont.systemFont(ofSize: fontSize)
 
         // Convert SwiftUI colors to NSColor
-        let bodyColor = NSColor(ThemeColors.shared(for: colorScheme).primaryText)
-        let linkColor = NSColor(ThemeColors.shared(for: colorScheme).accent)
+        let bodyColor = NSColor(primaryText)
+        let linkColor = NSColor(accent)
 
         // Remove all existing styling attributes
         mutableString.removeAttribute(.foregroundColor, range: textRange)
@@ -914,97 +586,43 @@ struct UpdateDetailView: View {
 
     @ViewBuilder
     private func unsupportedContentView(for app: UpdateableApp) -> some View {
-        VStack(alignment: .leading, spacing: 20) {
+        VStack(alignment: .leading, spacing: 12) {
             Text("This application does not have a supported installer. You may try to adopt it into Homebrew if it exists in the Cask repo.")
-                .font(.body)
-                .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                .padding(.horizontal)
-
-            // Inline adoption view
-            if isSearchingCasks || brewManager.allAvailableCasks.isEmpty {
-                HStack {
-                    Spacer()
-                    VStack(spacing: 12) {
-                        ProgressView()
-                            .scaleEffect(1.2)
-                        Text("Searching for matching casks...")
-                            .font(.body)
-                            .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if isSearchingCasks || (brewManager.isLoadingAvailablePackages && brewManager.allAvailableCasks.isEmpty) {
+                ProgressView("Searching for matching casks...")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if brewManager.allAvailableCasks.isEmpty {
+                VStack(spacing: 12) {
+                    if let issue = brewManager.availableCatalogIssue {
+                        Label(issue, systemImage: "exclamationmark.triangle")
+                    } else {
+                        Text("No packages found").foregroundStyle(.secondary)
                     }
-                    Spacer()
+                    Button("Retry") { caskAttempt += 1 }
                 }
-                .frame(maxHeight: .infinity)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                VStack(spacing: 0) {
-                    // Scrollable matching casks section
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 20) {
-                            CaskAdoptionContentView(
-                                matchingCasks: $matchingCasks,
-                                selectedCaskToken: $selectedCaskToken,
-                                manualEntry: $manualEntry,
-                                manualEntryValidation: $manualEntryValidation,
-                                adoptionError: $adoptionError,
-                                onManualEntryChange: validateManualEntry,
-                                limitCaskListHeight: false,
-                                showManualEntry: false
-                            )
-                        }
-                        .padding(.horizontal)
-                    }
-                    .scrollIndicators(scrollIndicators ? .visible : .hidden)
+                CaskAdoptionContentView(
+                    matchingCasks: matchingCasks,
+                    selectedCaskToken: $selectedCaskToken,
+                    manualEntry: $manualEntry,
+                    manualEntryValidation: $manualEntryValidation,
+                    adoptionError: $adoptionError,
+                    onManualEntryChange: validateManualEntry
+                )
+                .disabled(isAdopting)
 
-                    // Bottom-pinned manual entry and button section
-                    VStack(alignment: .leading, spacing: 12) {
-//                        Divider()
-
-                        // Manual entry section
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("Manual Entry")
-                                .font(.headline)
-                                .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-
-                            Text("If the correct cask isn't listed above, enter the cask token manually:")
-                                .font(.caption)
-                                .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-
-                            HStack(spacing: 8) {
-                                TextField("e.g., firefox", text: $manualEntry)
-                                    .textFieldStyle(.roundedBorder)
-                                    .onChange(of: manualEntry) { newValue in
-                                        validateManualEntry(newValue)
-                                    }
-
-                                if !manualEntry.isEmpty {
-                                    if let validation = manualEntryValidation {
-                                        Image(systemName: "checkmark.circle.fill")
-                                            .foregroundStyle(.green)
-                                            .help("Valid cask: \(validation.displayName)")
-                                    } else if manualEntry.count >= 2 {
-                                        Image(systemName: "xmark.circle.fill")
-                                            .foregroundStyle(.red)
-                                            .help("Cask not found")
-                                    }
-                                }
-                            }
-                        }
-
-                        // Adopt button
-                        HStack {
-                            Spacer()
-                            Button(isAdopting ? "Adopting..." : "Adopt with Homebrew") {
-                                performAdoption(for: app)
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .disabled(isAdopting || !canAdopt)
-                            .id(app.id)
-                        }
-                    }
-                    .padding([.horizontal, .top])
-                    .background(ThemeColors.shared(for: colorScheme).primaryBG)
+                Button(isAdopting ? LocalizedStringKey("Adopting...") : "Adopt with Homebrew") {
+                    performAdoption(for: app)
                 }
+                .buttonStyle(.borderedProminent)
+                .disabled(!canAdopt)
+                .frame(maxWidth: .infinity, alignment: .trailing)
             }
         }
+        .task(id: caskAttempt) { await loadCasksForAdoption(for: app) }
     }
 
     // MARK: - Adoption Support Methods
@@ -1030,40 +648,19 @@ struct UpdateDetailView: View {
         return manualEntryValidation
     }
 
-    private func loadCasksForAdoption() {
-        guard let app = app else { return }
-
-        // Load casks if not already loaded
-        if brewManager.allAvailableCasks.isEmpty {
-            isSearchingCasks = true
-            Task {
-                await brewManager.loadAvailablePackages(appState: appState)
-                await MainActor.run {
-                    searchForMatchingCasks(for: app)
-                }
-            }
-        } else {
-            searchForMatchingCasks(for: app)
-        }
-    }
-
-    private func searchForMatchingCasks(for app: UpdateableApp) {
+    // The selection owns this task. Ignore stale results when moving through the sidebar.
+    private func loadCasksForAdoption(for app: UpdateableApp) async {
         isSearchingCasks = true
-
-        Task {
-            try? await Task.sleep(nanoseconds: 100_000_000)  // 0.1 seconds
-
-            let matches = findMatchingCasks(for: app.appInfo, from: brewManager.allAvailableCasks)
-
-            await MainActor.run {
-                matchingCasks = matches
-                isSearchingCasks = false
-
-                // Auto-select first compatible cask if there's only one
-                if matches.count == 1, matches[0].isVersionCompatible {
-                    selectedCaskToken = matches[0].token
-                }
-            }
+        if brewManager.allAvailableCasks.isEmpty {
+            await brewManager.loadAvailablePackages(appState: appState)
+        }
+        do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+        let matches = findMatchingCasks(for: app.appInfo, from: brewManager.allAvailableCasks)
+        guard !Task.isCancelled else { return }
+        matchingCasks = matches
+        isSearchingCasks = false
+        if matches.count == 1, matches[0].isVersionCompatible {
+            selectedCaskToken = matches[0].token
         }
     }
 
@@ -1128,24 +725,89 @@ struct UpdateDetailView: View {
         }
     }
 
-    private func processedReleaseNotes(for app: UpdateableApp) -> String? {
-        // Priority: 1) Fetched external notes, 2) Inline description
-        guard let description = (app.fetchedReleaseNotes ?? app.releaseDescription)?.trimmingCharacters(in: .whitespacesAndNewlines) else {
-            return nil
+    private func loadReleaseNotes(for app: UpdateableApp) async {
+        guard app.fetchedReleaseNotes == nil,
+              let link = app.releaseNotesLink, let url = URL(string: link) else { return }
+
+        loadingNotesID = app.id
+        defer {
+            if loadingNotesID == app.id { loadingNotesID = nil }
         }
+        do {
+            // Avoid fetching external pages for rows passed over during keyboard navigation.
+            try await Task.sleep(for: .milliseconds(180))
+            let request = URLRequest(url: url, timeoutInterval: 3)
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard !Task.isCancelled,
+                  let response = response as? HTTPURLResponse, (200..<300).contains(response.statusCode),
+                  let content = String(data: data, encoding: .utf8),
+                  !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+            updateManager.updateFetchedReleaseNotes(for: app.id, content: content)
+        } catch {
+            // Keep any inline notes when selection changes or the request fails.
+        }
+    }
 
-        let htmlDescription = formattedReleaseDescription(description, for: app)
+    /// Keep progress ticks out of the HTML importer. The rendered text still
+    /// tracks the selected source, the user's theme and the scaled body font.
+    private struct ReleaseNotesText: View, Equatable {
+        let notes: String
+        let source: UpdateSource
+        let fontSize: CGFloat
+        let primaryText: Color
+        let accent: Color
 
-        // Check if content is already HTML (contains tags)
-        let isHTML = htmlDescription.contains("<") && htmlDescription.contains(">")
+        var body: some View {
+            let description = notes.trimmingCharacters(in: .whitespacesAndNewlines)
+            if description.range(of: #"</?[A-Za-z][^>]*>"#, options: .regularExpression) != nil {
+                HTMLNotes(html: description, fontSize: fontSize, primaryText: primaryText, accent: accent)
+                    .id(description)
+            } else {
+                let text = source == .appStore ? description : UpdateDetailView.preprocessChangelogText(description)
+                Text(verbatim: text).font(.body).foregroundStyle(primaryText)
+            }
+        }
+    }
 
-        if isHTML {
-            // For HTML content: just clean up malformed tags
-            return preprocessHTML(htmlDescription)
-        } else {
-            // For plain text: join continuation lines and convert newlines to <br>
-            let cleaned = preprocessChangelogText(htmlDescription)
-            return cleaned.replacingOccurrences(of: "\n", with: "<br>")
+    /// Keep WebKit imports out of SwiftUI layout and table selection callbacks.
+    /// Release notes are text. Linked images, scripts and stylesheets aren't needed.
+    private struct HTMLNotes: View {
+        let html: String
+        let fontSize: CGFloat
+        let primaryText: Color
+        let accent: Color
+        @State private var document: NSAttributedString?
+        @State private var failed = false
+
+        var body: some View {
+            Group {
+                if let document {
+                    Text(UpdateDetailView.standardizeFont(
+                        in: document, fontSize: fontSize, primaryText: primaryText, accent: accent
+                    ))
+                } else if failed {
+                    Text("No release notes were found").foregroundStyle(.secondary)
+                } else {
+                    ProgressView("Loading...").controlSize(.small)
+                }
+            }
+            .task {
+                guard document == nil else { return }
+                do {
+                    try await Task.sleep(for: .milliseconds(120))
+                    let policy = #"<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">"#
+                    let source = policy + UpdateDetailView.preprocessHTML(html)
+                    let (result, _) = try await NSAttributedString.fromHTML(source, options: [.timeout: 5])
+                    try Task.checkCancellation()
+                    if result.string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        failed = true
+                    } else {
+                        document = result
+                    }
+                } catch {
+                    if !Task.isCancelled { failed = true }
+                }
+            }
         }
     }
 }

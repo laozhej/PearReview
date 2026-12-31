@@ -1,3 +1,4 @@
+// Modified for the personal Pear Review build on 2026-12-29.
 //
 //  UpdateManager.swift
 //  Pearcleaner
@@ -159,11 +160,16 @@ class UpdateManager: ObservableObject {
             .reduce(0) { $0 + $1.count }
     }
 
+    var batchUpdateCount: Int {
+        updatesBySource.filter { $0.key == .homebrew || $0.key == .sparkle }
+            .values.reduce(0) { $0 + $1.count }
+    }
+
     /// Progress of batch update (0.0 to 1.0)
     var updateAllProgress: Double {
         guard totalAppsToUpdate > 0 else { return 0 }
         let remaining = updatesBySource
-            .filter { $0.key != .unsupported && $0.key != .current }
+            .filter { $0.key != .appStore && $0.key != .unsupported && $0.key != .current }
             .values
             .flatMap { $0 }
             .filter { $0.isSelectedForUpdate }
@@ -175,7 +181,7 @@ class UpdateManager: ObservableObject {
     var completedAppsCount: Int {
         guard totalAppsToUpdate > 0 else { return 0 }
         let remaining = updatesBySource
-            .filter { $0.key != .unsupported && $0.key != .current }
+            .filter { $0.key != .appStore && $0.key != .unsupported && $0.key != .current }
             .values
             .flatMap { $0 }
             .filter { $0.isSelectedForUpdate }
@@ -398,9 +404,6 @@ class UpdateManager: ObservableObject {
         // Only flush caches and reload apps if explicitly requested or debug mode enabled
         // This significantly improves performance for regular update checks
         if forceReload || debugLogging || AppState.shared.sortedApps.isEmpty {
-            // Flush bundle caches (useful for testing with fake versions in debug mode)
-            Pearcleaner.flushBundleCaches(for: AppState.shared.sortedApps)
-
             // Reload apps from disk to detect newly installed/uninstalled apps
             let folderPaths = await MainActor.run {
                 FolderSettingsManager.shared.folderPaths
@@ -625,8 +628,10 @@ class UpdateManager: ObservableObject {
     }
 
     private func processSourceResults(source: UpdateSource, apps: [UpdateableApp]) async {
-        // Sort alphabetically
-        let sortedApps = apps.sorted { $0.appInfo.appName.sortKey < $1.appInfo.appName.sortKey }
+        // Compute expensive localized sort keys once per result, including CJK names.
+        let sortedApps = apps.map { (key: $0.appInfo.appName.sortKey, app: $0) }
+            .sorted { $0.key < $1.key }
+            .map(\.app)
 
         // Filter ignored and version-skipped apps
         let ignored = ignoredApps
@@ -708,7 +713,7 @@ class UpdateManager: ObservableObject {
 
                 // Perform upgrade
                 do {
-                    try await HomebrewController.shared.upgradePackage(name: cask)
+                    try await HomebrewController.shared.upgradePackage(name: cask, cask: HomebrewPackageID.isCaskForUpdate(name: cask, bundleIdentifier: app.appInfo.bundleIdentifier))
 
                     GlobalConsoleManager.shared.appendOutput("✓ Successfully updated \(app.appInfo.appName) to version \(app.availableVersion ?? "unknown")\n", source: CurrentPage.updater.title)
 
@@ -732,68 +737,10 @@ class UpdateManager: ObservableObject {
             }
 
         case .appStore:
-            if let adamID = app.adamID {
-                GlobalConsoleManager.shared.appendOutput("Starting App Store update for \(app.appInfo.appName) (adamID: \(adamID))...\n", source: CurrentPage.updater.title)
-
-                // Update the app status
-                if var apps = updatesBySource[.appStore],
-                   let index = apps.firstIndex(where: { $0.id == app.id }) {
-                    apps[index].status = .downloading
-                    updatesBySource[.appStore] = apps
-                }
-
-                // Perform update (new API throws errors)
-                do {
-                    try await AppStoreUpdater.shared.updateApp(adamID: adamID, appPath: app.appInfo.path, isIOSApp: app.isIOSApp) { [weak self] progress, status in
-                        Task { @MainActor in
-                            guard let self = self else { return }
-                            if var apps = self.updatesBySource[.appStore],
-                               let index = apps.firstIndex(where: { $0.id == app.id }) {
-                                apps[index].progress = progress
-
-                                // Update status based on App Store phase
-                                if status.contains("Downloading") || status.contains("Preparing") {
-                                    // Phase 0 or 4: Downloading or preparing
-                                    apps[index].status = .downloading
-                                    self.updatesBySource[.appStore] = apps
-                                } else if status.contains("Installing") {
-                                    // Phase 1: Installing
-                                    apps[index].status = .installing
-                                    self.updatesBySource[.appStore] = apps
-                                } else if status.contains("Completed") || status.contains("Already up to date") {
-                                    // Phase 5 or no download needed: Complete - remove from list and refresh
-                                    Task {
-                                        await self.removeFromUpdatesList(appID: app.id, source: .appStore)
-                                        await self.refreshApps(updatedApp: app.appInfo)
-                                    }
-                                } else {
-                                    // Other phases: Keep updating progress but maintain current status
-                                    self.updatesBySource[.appStore] = apps
-                                }
-                            }
-                        }
-                    }
-
-                    // Update succeeded - refresh happens via completion callback above
-                    UpdaterDebugLogger.shared.log(.appStore, "✅ App Store update completed for adamID \(adamID)")
-                    GlobalConsoleManager.shared.appendOutput("✓ Successfully updated \(app.appInfo.appName) from App Store\n", source: CurrentPage.updater.title)
-
-                } catch {
-                    // Handle errors from the new throwing API
-                    let message = error.localizedDescription
-                    printOS("❌ App Store update failed for adamID \(adamID): \(message)")
-                    GlobalConsoleManager.shared.appendOutput("✗ Failed to update \(app.appInfo.appName) from App Store: \(message)\n", source: CurrentPage.updater.title)
-
-                    // Update UI to show error (matching Sparkle's error display pattern)
-                    if var apps = updatesBySource[.appStore],
-                       let index = apps.firstIndex(where: { $0.id == app.id }) {
-                        apps[index].status = .failed(message)
-                        apps[index].progress = 0.0
-                        updatesBySource[.appStore] = apps
-                    }
-                }
+            // The store owns purchase, installation and confirmation. Never mark a handoff completed.
+            if let id = app.adamID, let url = URL(string: "macappstore://itunes.apple.com/app/id\(id)") {
+                NSWorkspace.shared.open(url)
             }
-
         case .sparkle:
             // Use Sparkle's updater via UpdateQueue to prevent concurrent update conflicts
             // SPUUpdater will automatically get feed URL from Info.plist via delegate
@@ -861,74 +808,8 @@ class UpdateManager: ObservableObject {
         }
     }
 
-    /// Update an iOS app from the App Store
-    func updateIOSApp(_ app: UpdateableApp) async {
-        guard app.isIOSApp, let adamID = app.adamID else {
-            printOS("❌ Not an iOS app or missing adamID")
-            GlobalConsoleManager.shared.appendOutput("✗ Not an iOS app or missing adamID for \(app.appInfo.appName)\n", source: CurrentPage.updater.title)
-            return
-        }
-
-        GlobalConsoleManager.shared.appendOutput("Starting iOS app update for \(app.appInfo.appName) (adamID: \(adamID))...\n", source: CurrentPage.updater.title)
-
-        // Update status
-        if var apps = updatesBySource[.appStore],
-           let index = apps.firstIndex(where: { $0.id == app.id }) {
-            apps[index].status = .downloading
-            apps[index].progress = 0.0
-            updatesBySource[.appStore] = apps
-        }
-
-        // Call AppStoreUpdater to download (which will trigger our observer)
-        do {
-            try await AppStoreUpdater.shared.updateApp(
-                adamID: adamID,
-                appPath: app.appInfo.path,
-                isIOSApp: true,
-                progress: { [weak self] progress, status in
-                    Task { @MainActor in
-                        guard let self = self else { return }
-                        if var apps = self.updatesBySource[.appStore],
-                           let index = apps.firstIndex(where: { $0.id == app.id }) {
-                            apps[index].progress = progress
-
-                            // Update status based on App Store phase (match real updateApp logic)
-                            if status.contains("Downloading") || status.contains("Preparing") {
-                                // Phase 0 or 4: Downloading or preparing
-                                apps[index].status = .downloading
-                                self.updatesBySource[.appStore] = apps
-                            } else if status.contains("Installing") {
-                                // Phase 1: Installing
-                                apps[index].status = .installing
-                                self.updatesBySource[.appStore] = apps
-                            } else if status.contains("Completed") || status.contains("Already up to date") {
-                                // Phase 5 or no download needed: Complete - remove from list and refresh
-                                Task {
-                                    await self.removeFromUpdatesList(appID: app.id, source: .appStore)
-                                    await self.refreshApps(updatedApp: app.appInfo)
-                                }
-                            } else {
-                                // Other phases: Keep updating progress but maintain current status
-                                self.updatesBySource[.appStore] = apps
-                            }
-                        }
-                    }
-                }
-            )
-            GlobalConsoleManager.shared.appendOutput("✓ Successfully updated iOS app \(app.appInfo.appName)\n", source: CurrentPage.updater.title)
-        } catch {
-            printOS("❌ iOS app update failed: \(error)")
-            GlobalConsoleManager.shared.appendOutput("✗ Failed to update iOS app \(app.appInfo.appName): \(error.localizedDescription)\n", source: CurrentPage.updater.title)
-            if var apps = updatesBySource[.appStore],
-               let index = apps.firstIndex(where: { $0.id == app.id }) {
-                apps[index].status = .failed("Open in App Store to update using the App Store button to the left.")
-                updatesBySource[.appStore] = apps
-            }
-        }
-    }
-
     func updateAll(source: UpdateSource) async {
-        guard let apps = updatesBySource[source] else { return }
+        guard source != .appStore, source != .current, source != .unsupported, let apps = updatesBySource[source] else { return }
 
         // Only update apps that are selected for update
         let selectedApps = apps.filter { $0.isSelectedForUpdate }
@@ -944,13 +825,16 @@ class UpdateManager: ObservableObject {
 
     /// Update all selected apps across all sources (concurrent per-source)
     func updateSelectedApps() async {
-        // Count total selected apps across updateable sources only (exclude .current and .unsupported)
-        let totalSelected = updatesBySource
-            .filter { $0.key != .unsupported && $0.key != .current }
-            .values
-            .flatMap { $0 }
-            .filter { $0.isSelectedForUpdate }
-            .count
+        // Freeze the same eligible selection for both progress and execution.
+        // Informational rows also default to selected, but must never be queued.
+        guard !isUpdatingAll else { return }
+        let batches = updatesBySource.compactMap { source, apps -> [UpdateableApp]? in
+            guard source != .appStore, source != .current, source != .unsupported else { return nil }
+            let selected = apps.filter(\.isSelectedForUpdate)
+            return selected.isEmpty ? nil : selected
+        }
+        let totalSelected = batches.reduce(0) { $0 + $1.count }
+        guard totalSelected > 0 else { return }
         totalAppsToUpdate = totalSelected
         isUpdatingAll = true
 
@@ -962,17 +846,11 @@ class UpdateManager: ObservableObject {
         GlobalConsoleManager.shared.appendOutput("Starting updates for \(totalSelected) selected app(s) across all sources...\n", source: CurrentPage.updater.title)
 
         await withTaskGroup(of: Void.self) { group in
-            // Process each source's updates concurrently in separate Tasks
-            for source in UpdateSource.allCases {
-                if let apps = updatesBySource[source] {
-                    let selectedApps = apps.filter { $0.isSelectedForUpdate }
-                    if !selectedApps.isEmpty {
-                        group.addTask {
-                            // Within each source, process apps sequentially
-                            for app in selectedApps {
-                                await self.updateApp(app)
-                            }
-                        }
+            for batch in batches {
+                group.addTask {
+                    for app in batch {
+                        guard !Task.isCancelled else { return }
+                        await self.updateApp(app)
                     }
                 }
             }
@@ -1004,13 +882,6 @@ class UpdateManager: ObservableObject {
     private func refreshApps(updatedApp: AppInfo? = nil) async {
         let folderPaths = await MainActor.run {
             FolderSettingsManager.shared.folderPaths
-        }
-
-        // Only flush cache for the app that was just updated (or all if none specified)
-        if let app = updatedApp {
-            Pearcleaner.flushBundleCaches(for: [app])
-        } else {
-            Pearcleaner.flushBundleCaches(for: AppState.shared.sortedApps)
         }
 
         await loadAppsAsync(folderPaths: folderPaths, useStreaming: false)

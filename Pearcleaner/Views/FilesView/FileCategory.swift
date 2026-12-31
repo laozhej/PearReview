@@ -1,3 +1,4 @@
+// Modified for the personal Pear Review build on 2026-12-15.
 //
 //  FileCategory.swift
 //  Pearcleaner
@@ -68,11 +69,11 @@ enum FileCategory: String, CaseIterable, Identifiable {
 
 // MARK: - Categorization Function
 
-func categorizeFile(_ url: URL) -> FileCategory {
+func categorizeFile(_ url: URL, bundle: URL? = nil) -> FileCategory {
     let path = url.path
 
     // Check if it's an app bundle (should be first)
-    if url.pathExtension == "app" {
+    if path == bundle?.path {
         return .application
     }
 
@@ -143,22 +144,16 @@ func categorizeFile(_ url: URL) -> FileCategory {
 
 struct GroupedFiles {
     let category: FileCategory
-    var files: [URL]
-    var totalSize: Int64
-    var isExpanded: Bool
-
-    // Selection state
-    var allSelected: Bool      // All files in category selected
-    var someSelected: Bool     // Some (but not all) files selected
+    let files: [URL]
+    let isExpanded: Bool
+    let selected: Int
+    let eligible: Int
+    let canToggle: Bool
+    var allSelected: Bool { eligible > 0 && selected == eligible }
 }
-
-// MARK: - FileCategoryView Component
 
 struct FileCategoryView: View {
     @EnvironmentObject var appState: AppState
-    @Environment(\.colorScheme) var colorScheme
-    @AppStorage("settings.interface.animationEnabled") private var animationEnabled: Bool = true
-
     let group: GroupedFiles
     let onToggleExpand: () -> Void
     let onToggleSelection: () -> Void
@@ -167,52 +162,45 @@ struct FileCategoryView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            // Category Header
+            let title = LocalizedStringKey(group.category.rawValue)
             HStack(spacing: 10) {
-                // Expand/Collapse chevron
-                Button(action: onToggleExpand) {
-                    Image(systemName: group.isExpanded ? "chevron.down" : "chevron.right")
-                        .font(.caption)
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                        .frame(width: 10)
-                }
-                .buttonStyle(.plain)
-
-                // Category checkbox (select all in category)
                 Button(action: onToggleSelection) {
-                    Image(systemName: group.allSelected ? "checkmark.circle.fill" :
-                          (group.someSelected ? "circle.lefthalf.filled" : "circle"))
-                        .foregroundStyle(group.allSelected || group.someSelected ?
-                                       ThemeColors.shared(for: colorScheme).accent :
-                                       ThemeColors.shared(for: colorScheme).secondaryText)
-                        .font(.title3)
+                    Image(systemName: group.allSelected ? "checkmark.square.fill" :
+                          (group.selected > 0 ? "minus.square.fill" : "square"))
+                        .imageScale(.large)
                 }
+                .buttonStyle(.borderless)
+                .disabled(!group.canToggle)
+                .accessibilityLabel(Text(title))
+                .accessibilityValue(Text("\(group.selected) of \(group.eligible) selected"))
+                .help(group.files.contains { appState.appInfo.reviewReasons[$0] != nil }
+                      ? "Toggle verified items in this category"
+                      : (group.allSelected ? "Deselect all files in this category" : "Select all files in this category"))
+
+                // Keep the disclosure and bulk actions separate so a checkbox
+                // click never bubbles up to a second collapse gesture.
+                Button(action: onToggleExpand) {
+                    HStack(spacing: 8) {
+                        Image(systemName: group.isExpanded ? "chevron.down" : "chevron.forward")
+                            .foregroundStyle(.secondary)
+                            .frame(width: 12)
+                            .accessibilityHidden(true)
+                        Label(title, systemImage: group.category.icon)
+                        Text(group.files.count, format: .number)
+                            .monospacedDigit()
+                            .foregroundStyle(ThemeColors.metadataLabel)
+                        Spacer(minLength: 4)
+                        Text(verbatim: appState.appInfo.displaySize(of: group.files))
+                            .monospacedDigit()
+                    }
+                    .contentShape(Rectangle())
+                }
+                .font(.headline)
                 .buttonStyle(.plain)
-                .help(group.allSelected ? "Deselect all files in this category" : "Select all files in this category")
-
-                // Category name
-                Text(group.category.rawValue)
-                    .font(.headline)
-                    .fontWeight(.semibold)
-                    .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-
-                // File count
-                Text(verbatim: "(\(group.files.count))")
-                    .font(.caption)
-                    .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-
-                Spacer()
-
-                // Total size
-                Text(formatByte(size: group.totalSize).human)
-                    .font(.caption)
-                    .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
+                .accessibilityAddTraits(.isHeader)
+                .accessibilityValue(group.isExpanded ? Text("Expanded") : Text("Collapsed"))
             }
             .padding(.vertical, 8)
-            .contentShape(Rectangle())
-            .onTapGesture {
-                onToggleExpand()
-            }
 
             // Files in category (only if expanded)
             if group.isExpanded {
@@ -225,98 +213,6 @@ struct FileCategoryView: View {
                                 isSelected: fileItemBinding(path)
                             )
                             .padding(.leading, 35) // Indent files under category
-
-                            if index < group.files.count - 1 {
-                                Divider()
-                                    .padding(.leading, 35)
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-// MARK: - ZombieFileCategoryView Component
-
-struct ZombieFileCategoryView: View {
-    @EnvironmentObject var appState: AppState
-    @Environment(\.colorScheme) var colorScheme
-    @AppStorage("settings.interface.animationEnabled") private var animationEnabled: Bool = true
-
-    let group: GroupedFiles
-    let onToggleExpand: () -> Void
-    let onToggleSelection: () -> Void
-    let fileItemBinding: (URL) -> Binding<Bool>
-    @Binding var memoizedFiles: [URL]
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            // Category Header
-            HStack(spacing: 10) {
-                // Expand/Collapse chevron
-                Button(action: onToggleExpand) {
-                    Image(systemName: group.isExpanded ? "chevron.down" : "chevron.right")
-                        .font(.caption)
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                        .frame(width: 10)
-                }
-                .buttonStyle(.plain)
-
-                // Category checkbox (select all in category)
-                Button(action: onToggleSelection) {
-                    Image(systemName: group.allSelected ? "checkmark.circle.fill" :
-                          (group.someSelected ? "circle.lefthalf.filled" : "circle"))
-                        .foregroundStyle(group.allSelected || group.someSelected ?
-                                       ThemeColors.shared(for: colorScheme).accent :
-                                       ThemeColors.shared(for: colorScheme).secondaryText)
-                        .font(.title3)
-                }
-                .buttonStyle(.plain)
-                .help(group.allSelected ? "Deselect all files in this category" : "Select all files in this category")
-
-                // Category name
-                Text(group.category.rawValue)
-                    .font(.headline)
-                    .fontWeight(.semibold)
-                    .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-
-                // File count
-                Text(verbatim: "(\(group.files.count))")
-                    .font(.caption)
-                    .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-
-                Spacer()
-
-                // Total size
-                Text(formatByte(size: group.totalSize).human)
-                    .font(.caption)
-                    .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-            }
-            .padding(.vertical, 8)
-            .contentShape(Rectangle())
-            .onTapGesture {
-                onToggleExpand()
-            }
-
-            // Files in category (only if expanded)
-            if group.isExpanded {
-                LazyVStack(spacing: 0) {
-                    ForEach(Array(group.files.enumerated()), id: \.element) { index, path in
-                        VStack(spacing: 0) {
-                            if let fileSize = appState.zombieFile.fileSize[path],
-                               let fileIcon = appState.zombieFile.fileIcon[path],
-                               let iconImage = fileIcon.map(Image.init(nsImage:)) {
-                                ZombieFileDetailsItem(
-                                    size: fileSize,
-                                    icon: iconImage,
-                                    path: path,
-                                    memoizedFiles: $memoizedFiles,
-                                    isSelected: fileItemBinding(path)
-                                )
-                                .padding(.leading, 35) // Indent files under category
-                            }
 
                             if index < group.files.count - 1 {
                                 Divider()

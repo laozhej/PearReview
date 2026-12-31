@@ -1,3 +1,4 @@
+// Modified for the personal Pear Review build on 2026-11-17.
 //
 //  HomebrewAutoUpdateManager.swift
 //  Pearcleaner
@@ -103,9 +104,11 @@ class HomebrewAutoUpdateManager: ObservableObject {
     var originalRunUpgrade: Bool = false
     var originalRunCleanup: Bool = false
 
-    private let plistPath = "\(NSHomeDirectory())/Library/LaunchAgents/com.alienator88.Pearcleaner.homebrew-autoupdate.plist"
-    private let label = "com.alienator88.Pearcleaner.homebrew-autoupdate"
-    let logPath = "/tmp/homebrew-autoupdate.log"
+    private let plistPath = "\(NSHomeDirectory())/Library/LaunchAgents/local.tools.PearReview.homebrew-autoupdate.plist"
+    private let label = "local.tools.PearReview.homebrew-autoupdate"
+    private let logDirectory = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Logs/local.tools.PearReview", isDirectory: true)
+    var logPath: String { logDirectory.appendingPathComponent("homebrew-autoupdate.log").path }
 
     private init() {
         loadSchedule()
@@ -310,9 +313,14 @@ class HomebrewAutoUpdateManager: ObservableObject {
                                            attributes: nil)
         }
 
+        // Keep this app's opt-in agent log out of the shared temporary directory.
+        try fileManager.createDirectory(at: logDirectory, withIntermediateDirectories: true,
+                                        attributes: [.posixPermissions: 0o700])
+        guard ScanPath.physicalType(logDirectory) == S_IFDIR else { throw HomebrewAutoUpdateError.fileWriteFailed }
+
         // Write plist to LaunchAgents directory
         let plistURL = URL(fileURLWithPath: plistPath)
-        try data.write(to: plistURL)
+        try data.write(to: plistURL, options: .atomic)
 
         // Verify file was written
         guard FileManager.default.fileExists(atPath: plistPath) else {
@@ -365,8 +373,7 @@ class HomebrewAutoUpdateManager: ObservableObject {
 
     /// Check if log file exists
     func checkLogFiles() {
-        let fileManager = FileManager.default
-        logFileExists = fileManager.fileExists(atPath: logPath)
+        logFileExists = ScanPath.physicalType(URL(fileURLWithPath: logPath)) == S_IFREG
     }
 
     /// Refresh state by reloading schedule from plist and checking agent status
@@ -387,6 +394,7 @@ class HomebrewAutoUpdateManager: ObservableObject {
     /// Open log file in default text editor
     func openLogFile() {
         let url = URL(fileURLWithPath: logPath)
+        guard ScanPath.physicalType(url) == S_IFREG else { return }
         NSWorkspace.shared.open(url)
     }
 
@@ -543,7 +551,9 @@ class HomebrewAutoUpdateManager: ObservableObject {
         scriptLines.append("echo \"================================\"")
 
         // Wrap in braces for single execution block and redirect to overwrite log file
-        let scriptBlock = "{ " + scriptLines.joined(separator: "; ") + "; } > /tmp/homebrew-autoupdate.log 2>&1"
+        let output = ReviewedTrashBatch.quote(logPath)
+        let scriptBlock = "umask 077; test ! -L " + output + " && { " +
+            scriptLines.joined(separator: "; ") + "; } > " + output + " 2>&1"
 
         // Escape XML special characters for plist
         let escapedCommand = scriptBlock
@@ -617,8 +627,6 @@ class HomebrewAutoUpdateManager: ObservableObject {
             <dict>
                 <key>PATH</key>
                 <string>\(HomebrewController.shared.getBrewPrefix())/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
-                <key>SUDO_ASKPASS</key>
-                <string>\(Bundle.main.bundlePath)/Contents/Resources/askpass.sh</string>
             </dict>
             <key>RunAtLoad</key>
             <false/>

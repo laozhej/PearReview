@@ -1,3 +1,4 @@
+// Modified for the personal Pear Review build on 2026-12-29.
 //
 //  FileSearchModels.swift
 //  Pearcleaner
@@ -6,17 +7,32 @@
 //
 
 import Foundation
-import AppKit
 
 struct FileSearchResult: Identifiable, Hashable, Equatable {
-    let id = UUID()
+    let id: UUID
     let url: URL
     let name: String
-    let type: String  // file extension or "Folder"
+    let type: String
     let size: Int64
     let dateModified: Date
     let isDirectory: Bool
-    let icon: NSImage?
+    let identity: FileReviewIdentity?
+    let isEditable: Bool
+
+    init(id: UUID = UUID(), url: URL, name: String, type: String, size: Int64,
+         dateModified: Date, isDirectory: Bool, identity: FileReviewIdentity?) {
+        self.id = id
+        self.url = url
+        self.name = name
+        self.type = type
+        self.size = size
+        self.dateModified = dateModified
+        self.isDirectory = isDirectory
+        self.identity = identity
+        // Resolve this once on the worker. A fresh identity check is still
+        // required at the point of a rename or a move.
+        self.isEditable = identity?.locked == false && FileReviewSelection.canSelect(url)
+    }
 
     static func == (lhs: FileSearchResult, rhs: FileSearchResult) -> Bool {
         return lhs.id == rhs.id &&
@@ -35,6 +51,14 @@ struct FileSearchResult: Identifiable, Hashable, Equatable {
 }
 
 enum FilterType: Identifiable, Hashable {
+    // Keep the quick name field separate from editable conditions. Submitting
+    // again never appends a duplicate chip or modifies advanced filters.
+    static func includingName(_ input: String, in filters: [FilterType]) -> [FilterType] {
+        let query = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        let name = FilterType.name(.contains, query)
+        return query.isEmpty || filters.contains(name) ? filters : filters + [name]
+    }
+
     case name(NameFilterType, String)
     case fileExtension(ExtensionFilterType, String)  // comma-separated extensions
     case size(SizeFilterType, Int64, Int64?)  // second param is max for "between"
@@ -81,7 +105,7 @@ enum FilterType: Identifiable, Hashable {
             }
             return "\(type.displayName): \(formatter.string(from: value))"
         case .kind(let type):
-            return "Kind: \(type.displayName)"
+            return type.displayName
         case .tags(let type, let value):
             return "\(type.displayName): \(value)"
         case .comment(let type, let value):
@@ -107,12 +131,12 @@ enum NameFilterType: String, CaseIterable {
 
     var displayName: String {
         switch self {
-        case .contains: return "Name contains"
-        case .doesntContain: return "Name doesn't contain"
-        case .startsWith: return "Name starts with"
-        case .endsWith: return "Name ends with"
-        case .equals: return "Name equals"
-        case .regex: return "Name matches regex"
+        case .contains: return String(localized: "Name contains")
+        case .doesntContain: return String(localized: "Name doesn't contain")
+        case .startsWith: return String(localized: "Name starts with")
+        case .endsWith: return String(localized: "Name ends with")
+        case .equals: return String(localized: "Name equals")
+        case .regex: return String(localized: "Name matches regex")
         }
     }
 }
@@ -123,8 +147,8 @@ enum ExtensionFilterType: String, CaseIterable {
 
     var displayName: String {
         switch self {
-        case .includes: return "Extension is"
-        case .excludes: return "Extension is not"
+        case .includes: return String(localized: "Extension is")
+        case .excludes: return String(localized: "Extension is not")
         }
     }
 }
@@ -137,10 +161,10 @@ enum SizeFilterType: String, CaseIterable {
 
     var displayName: String {
         switch self {
-        case .greaterThan: return "Size greater than"
-        case .lessThan: return "Size less than"
-        case .between: return "Size between"
-        case .equals: return "Size equals"
+        case .greaterThan: return String(localized: "Size greater than")
+        case .lessThan: return String(localized: "Size less than")
+        case .between: return String(localized: "Size between")
+        case .equals: return String(localized: "Size equals")
         }
     }
 }
@@ -155,12 +179,12 @@ enum DateFilterType: String, CaseIterable {
 
     var displayName: String {
         switch self {
-        case .createdBefore: return "Created before"
-        case .createdAfter: return "Created after"
-        case .createdBetween: return "Created between"
-        case .modifiedBefore: return "Modified before"
-        case .modifiedAfter: return "Modified after"
-        case .modifiedBetween: return "Modified between"
+        case .createdBefore: return String(localized: "Created before")
+        case .createdAfter: return String(localized: "Created after")
+        case .createdBetween: return String(localized: "Created between")
+        case .modifiedBefore: return String(localized: "Modified before")
+        case .modifiedAfter: return String(localized: "Modified after")
+        case .modifiedBetween: return String(localized: "Modified between")
         }
     }
 }
@@ -173,10 +197,10 @@ enum KindFilterType: String, CaseIterable {
 
     var displayName: String {
         switch self {
-        case .file: return "File"
-        case .folder: return "Folder"
-        case .package: return "Package"
-        case .alias: return "Alias"
+        case .file: return String(localized: "File")
+        case .folder: return String(localized: "Folder")
+        case .package: return String(localized: "Package")
+        case .alias: return String(localized: "Alias")
         }
     }
 }
@@ -190,11 +214,11 @@ enum SortColumn: String, CaseIterable {
 
     var displayName: String {
         switch self {
-        case .name: return "Name"
-        case .type: return "Type"
-        case .size: return "Size"
-        case .dateModified: return "Date Modified"
-        case .path: return "Path"
+        case .name: return String(localized: "Name")
+        case .type: return String(localized: "Type")
+        case .size: return String(localized: "Size")
+        case .dateModified: return String(localized: "Date Modified")
+        case .path: return String(localized: "Path")
         }
     }
 }
@@ -216,10 +240,10 @@ enum TagFilterType: String, CaseIterable {
 
     var displayName: String {
         switch self {
-        case .hasTag: return "Has tag"
-        case .hasAnyOfTags: return "Has any of tags"
-        case .hasAllOfTags: return "Has all of tags"
-        case .doesntHaveTag: return "Doesn't have tag"
+        case .hasTag: return String(localized: "Has tag")
+        case .hasAnyOfTags: return String(localized: "Has any of tags")
+        case .hasAllOfTags: return String(localized: "Has all of tags")
+        case .doesntHaveTag: return String(localized: "Doesn't have tag")
         }
     }
 }
@@ -232,10 +256,10 @@ enum CommentFilterType: String, CaseIterable {
 
     var displayName: String {
         switch self {
-        case .contains: return "Comment contains"
-        case .doesntContain: return "Comment doesn't contain"
-        case .equals: return "Comment equals"
-        case .isEmpty: return "Comment is empty"
+        case .contains: return String(localized: "Comment contains")
+        case .doesntContain: return String(localized: "Comment doesn't contain")
+        case .equals: return String(localized: "Comment equals")
+        case .isEmpty: return String(localized: "Comment is empty")
         }
     }
 }

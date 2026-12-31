@@ -1,3 +1,4 @@
+// Modified for the personal Pear Review build on 2026-12-30.
 //
 //  AppCommands.swift
 //  Pearcleaner
@@ -10,20 +11,35 @@ import AlinFoundation
 
 struct AppCommands: Commands {
 
-    let appState: AppState
+    @ObservedObject var appState: AppState
+    @ObservedObject private var history = UndoHistoryManager.shared
     let locations: Locations
     let fsm: FolderSettingsManager
-    let updater: Updater
+    let updater: PersonalUpdater
     @AppStorage("settings.interface.animationEnabled") private var animationEnabled: Bool = true
-    @AppStorage("settings.general.selectedTab") private var selectedTab: CurrentTabView = .general
+    @AppStorage("settings.interface.hiddenPages") private var hiddenPagesData = Data()
     @State private var windowController = WindowManager()
     @ObservedObject private var debugLogger = UpdaterDebugLogger.shared
 
-    init(appState: AppState, locations: Locations, fsm: FolderSettingsManager, updater: Updater) {
+    init(appState: AppState, locations: Locations, fsm: FolderSettingsManager, updater: PersonalUpdater) {
         self.appState = appState
         self.locations = locations
         self.fsm = fsm
         self.updater = updater
+    }
+
+    // Menu items can be cached before a window becomes key. Check the live
+    // destination when invoking a shortcut, including during sheet transitions.
+    private var commandScope: WindowCommandScope {
+        WindowCommandScope.resolve(in: NSApp.keyWindow, mainActive: appState.activeMainWindow != nil,
+                                   modal: NSApp.modalWindow != nil, busy: appState.isMovingToTrash)
+    }
+
+    private var canHandleMainCommand: Bool { commandScope == .main }
+
+    private var canExport: Bool {
+        canHandleMainCommand && appState.currentPage == .applications
+            && appState.currentView == .files && !appState.selectedItems.isEmpty
     }
 
     var body: some Commands {
@@ -47,189 +63,88 @@ struct AppCommands: Commands {
             .keyboardShortcut(",", modifiers: .command)
 
             Button {
-                updater.checkForUpdates(sheet: true, force: true)
+                reviewOwnBundle(appState: appState)
             } label: {
-                Label("Check for Updates", systemImage: "tray.and.arrow.down.fill")
+                Label("Move Pear Review to Trash…", systemImage: "trash")
             }
-            .keyboardShortcut("u", modifiers: .command)
-
-            Button {
-                showCustomAlert(
-                    title: "Warning!",
-                    message: "Pearcleaner and all of its files will be cleanly removed, are you sure?",
-                    okText: "Uninstall",
-                    style: .warning,
-                    onOk: {
-                        uninstallPearcleaner(appState: appState, locations: locations)
-                    }
-                )
-            } label: {
-                Label("Uninstall Pearcleaner", systemImage: "trash.fill")
-            }
+            .disabled(appState.isMovingToTrash || appState.isArchiving || history.isRestoring || !canHandleMainCommand)
 
         }
 
         
         
-        // Edit Menu
-        CommandGroup(replacing: .undoRedo) {
+        // Leave standard Undo and Redo to the focused field editor. Restoring
+        // removed files is independent of text edits, even when undo is empty.
+        CommandGroup(after: .undoRedo) {
+            Divider()
 
-            Button
-            {
-                let result = undoTrash()
-                if result {
-                    if appState.currentPage == .plugins {
-                        // For plugins view, post notification to refresh
-                        NotificationCenter.default.post(name: NSNotification.Name("PluginsViewShouldRefresh"), object: nil)
-                    } else if appState.currentPage == .fileSearch {
-                        // For file search view, post notification to undo (has unique cache logic)
-                        NotificationCenter.default.post(name: NSNotification.Name("FileSearchViewShouldUndo"), object: nil)
-                    } else if appState.currentPage == .orphans {
-                        // For orphans view, post notification to refresh
-                        NotificationCenter.default.post(name: NSNotification.Name("ZombieViewShouldRefresh"), object: nil)
-                    } else if appState.currentPage == .packages {
-                        // For packages view, post notification to refresh
-                        NotificationCenter.default.post(name: NSNotification.Name("PackagesViewShouldRefresh"), object: nil)
-                    } else if appState.currentPage == .development {
-                        // For development view, post notification to refresh
-                        NotificationCenter.default.post(name: NSNotification.Name("DevelopmentViewShouldRefresh"), object: nil)
-                    } else {
-                        loadApps(folderPaths: fsm.folderPaths)
-                        // After reload, if we're viewing files, refresh the file view
-                        if appState.currentView == .files {
-                            Task { @MainActor in
-                                try? await Task.sleep(nanoseconds: 500_000_000)
-                                showAppInFiles(appInfo: appState.appInfo, appState: appState, locations: locations)
-                            }
-                        }
-                    }
+            Button {
+                guard canHandleMainCommand, !history.isRestoring, !appState.showDeleteHistory,
+                      let id = history.latestUndo else { return }
+                Task { @MainActor in
+                    await restoreRemovedFiles([id], appState: appState, fsm: fsm, locations: locations)
                 }
-
             } label: {
                 Label("Undo Removal", systemImage: "clear")
             }
-            .keyboardShortcut("z", modifiers: .command)
-            .disabled(!FileManagerUndo.shared.undoManager.canUndo)
+            .keyboardShortcut("z", modifiers: [.command, .option])
+            .disabled(history.latestUndo == nil || history.isRestoring || appState.isMovingToTrash
+                      || appState.showDeleteHistory)
 
             Divider()
 
             Button {
+                guard canHandleMainCommand, !history.isRestoring else { return }
+                history.dismissIssue()
                 appState.showDeleteHistory = true
             } label: {
                 Label("Delete History", systemImage: "clock.arrow.circlepath")
             }
             .keyboardShortcut("y", modifiers: [.command, .shift])
-            .disabled(UndoHistoryManager.shared.history.isEmpty)
+            .disabled(history.history.isEmpty || history.isRestoring || appState.isMovingToTrash)
 
         }
 
 
-        // Window Menu
+        CommandGroup(after: .textEditing) {
+            Button("Search") {
+                switch commandScope {
+                case .packageReview:
+                    NotificationCenter.default.post(name: .focusPackageFiles, object: NSApp.keyWindow)
+                case .main, .settings:
+                    NotificationCenter.default.post(name: .focusUtilitySearch, object: NSApp.keyWindow)
+                case .unavailable:
+                    break
+                }
+            }
+            .keyboardShortcut("f")
+            .disabled(appState.isMovingToTrash)
+        }
+
+        // Keep shortcuts stable even when some pages are hidden.
         CommandGroup(after: .sidebar) {
-
             Menu {
-                Button
-                {
-                    appState.currentPage = .applications
-
-                } label: {
-                    Text("Applications")
+                ForEach(CurrentPage.availablePages) { page in
+                    Button {
+                        guard canHandleMainCommand else { return }
+                        appState.currentPage = page
+                    } label: {
+                        Label(page.title, systemImage: page.icon)
+                    }
+                    .keyboardShortcut(KeyEquivalent(Character(String((page.rawValue + 1) % 10))))
+                    .disabled(appState.isMovingToTrash)
                 }
-                .keyboardShortcut("1", modifiers: .command)
-
-                Button
-                {
-                    appState.currentPage = .development
-
-                } label: {
-                    Text("Development")
-                }
-                .keyboardShortcut("2", modifiers: .command)
-
-                Button
-                {
-                    appState.currentPage = .fileSearch
-
-                } label: {
-                    Text("File Search")
-                }
-                .keyboardShortcut("3", modifiers: .command)
-
-                Button
-                {
-                    appState.currentPage = .homebrew
-
-                } label: {
-                    Text("Homebrew")
-                }
-                .keyboardShortcut("4", modifiers: .command)
-
-                Button
-                {
-                    appState.currentPage = .lipo
-
-                } label: {
-                    Text("App Lipo")
-                }
-                .keyboardShortcut("5", modifiers: .command)
-
-                Button
-                {
-                    appState.currentPage = .orphans
-
-                } label: {
-                    Text("Orphaned Files")
-                }
-                .keyboardShortcut("6", modifiers: .command)
-
-                Button
-                {
-                    appState.currentPage = .packages
-
-                } label: {
-                    Text("Packages")
-                }
-                .keyboardShortcut("7", modifiers: .command)
-
-                Button
-                {
-                    appState.currentPage = .plugins
-
-                } label: {
-                    Text("Plugins")
-                }
-                .keyboardShortcut("8", modifiers: .command)
-
-                Button
-                {
-                    appState.currentPage = .services
-
-                } label: {
-                    Text("Services")
-                }
-                .keyboardShortcut("9", modifiers: .command)
-
-                Button
-                {
-                    appState.currentPage = .updater
-
-                } label: {
-                    Text("Updater")
-                }
-                .keyboardShortcut("0", modifiers: .command)
-
             } label: {
                 Label("Navigate To", systemImage: "location.north.fill")
             }
-
         }
-
 
         // Tools Menu
         CommandMenu(Text("Tools", comment: "Tools Menu")) {
 
             Button {
                 Task { @MainActor in
+                    guard canHandleMainCommand, !history.isRestoring else { return }
                     switch appState.currentPage {
                     case .applications:
                         if appState.currentView == .files {
@@ -242,11 +157,9 @@ struct AppCommands: Commands {
                                 showAppInFiles(appInfo: currentAppInfo, appState: appState, locations: locations)
                             }
                         } else {
-                            // User is on empty view or app list - refresh the app list
+                            appState.loadVolumeInfo()
                             withAnimation(Animation.easeInOut(duration: animationEnabled ? 0.35 : 0)) {
-                                // Flush bundle caches before reloading to ensure fresh version info
-                                flushBundleCaches(for: appState.sortedApps)
-                                loadApps(folderPaths: fsm.folderPaths)
+                                loadApps(folderPaths: fsm.folderPaths, useStreaming: true)
                             }
                         }
                     case .development:
@@ -273,39 +186,47 @@ struct AppCommands: Commands {
                 Label("Refresh", systemImage: "arrow.counterclockwise.circle")
             }
             .keyboardShortcut("r", modifiers: .command)
+            .disabled(appState.isMovingToTrash || history.isRestoring ||
+                      (appState.currentPage == .homebrew && !HomebrewController.shared.isInstalled))
 
             Button
             {
-                if !appState.selectedItems.isEmpty {
+                if canExport {
                     createTarArchive(appState: appState)
                 }
             } label: {
-                Label("Bundle Files...", systemImage: "archivebox")
+                if appState.isArchiving {
+                    Label("Saving archive…", systemImage: "archivebox")
+                } else {
+                    Label("Bundle Files...", systemImage: "archivebox")
+                }
             }
             .keyboardShortcut("b", modifiers: .command)
-            .disabled(appState.selectedItems.isEmpty)
+            .disabled(!canExport || appState.isArchiving)
 
             Button
             {
-                if !appState.appInfo.bundleIdentifier.isEmpty {
+                if canExport, !appState.appInfo.bundleIdentifier.isEmpty {
                     saveURLsToFile(appState: appState)
                 }
             } label: {
                 Label("Export File Paths...", systemImage: "square.and.arrow.up")
             }
             .keyboardShortcut("e", modifiers: .command)
-            .disabled(appState.selectedItems.isEmpty)
+            .disabled(appState.currentPage != .applications ||
+                      appState.currentView != .files || appState.selectedItems.isEmpty || appState.isMovingToTrash)
 
             Button
             {
-                if !appState.appInfo.bundleIdentifier.isEmpty {
+                if canExport, !appState.appInfo.bundleIdentifier.isEmpty {
                     saveURLsToFile(appState: appState, copy: true)
                 }
             } label: {
                 Label("Copy File Paths", systemImage: "square.and.arrow.up")
             }
             .keyboardShortcut("c", modifiers: [.command, .option])
-            .disabled(appState.selectedItems.isEmpty)
+            .disabled(appState.currentPage != .applications ||
+                      appState.currentView != .files || appState.selectedItems.isEmpty || appState.isMovingToTrash)
 
         }
 
@@ -341,40 +262,12 @@ struct AppCommands: Commands {
 
             Divider()
 
-            // GitHub Menu
-            Button
-            {
-                NSWorkspace.shared.open(URL(string: "https://github.com/alienator88/Pearcleaner")!)
+            Button {
+                NSWorkspace.shared.open(LicenseDocument.upstream)
             } label: {
-                Label("View Repository", systemImage: "paperplane")
+                Label("Upstream Repository", systemImage: "arrow.up.right.square")
             }
 
-
-            Button
-            {
-                NSWorkspace.shared.open(URL(string: "https://github.com/alienator88/Pearcleaner/releases")!)
-            } label: {
-                Label("View Releases", systemImage: "paperplane")
-            }
-
-
-            Button
-            {
-                NSWorkspace.shared.open(URL(string: "https://github.com/alienator88/Pearcleaner/issues")!)
-            } label: {
-                Label("View Issues", systemImage: "paperplane")
-            }
-
-
-            Divider()
-
-
-            Button
-            {
-                NSWorkspace.shared.open(URL(string: "https://github.com/alienator88/Pearcleaner/issues/new/choose")!)
-            } label: {
-                Label("Submit New Issue", systemImage: "paperplane")
-            }
         }
 
 

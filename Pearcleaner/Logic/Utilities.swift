@@ -1,3 +1,4 @@
+// Modified for the personal Pear Review build on 2026-12-29.
 //
 //  Utilities.swift
 //  Pearcleaner
@@ -35,7 +36,7 @@ func playTrashSound(undo: Bool = false) {
 
 // Check if pear symlink exists
 func checkCLISymlink() -> Bool {
-    let filePath = "/usr/local/bin/pear"
+    let filePath = "/usr/local/bin/pear-review"
     let fileManager = FileManager.default
 
     guard fileManager.fileExists(atPath: filePath) else { return false }
@@ -48,18 +49,8 @@ func checkCLISymlink() -> Bool {
     }
 }
 
-// Fix legacy pearcleaner symlink if it exists
-func fixLegacySymlink() {
-    let legacyPath = "/usr/local/bin/pearcleaner"
-    let fileManager = FileManager.default
-    if fileManager.fileExists(atPath: legacyPath) {
-        manageSymlink(install: false, symlinkName: "pearcleaner")
-        manageSymlink(install: true, symlinkName: "pear")
-    }
-}
-
 // Install/uninstall symlink for CLI
-func manageSymlink(install: Bool, symlinkName: String = "pear") {
+func manageSymlink(install: Bool, symlinkName: String = "pear-review") {
     @AppStorage("settings.general.cli") var isCLISymlinked = false
 
     guard let appPath = Bundle.main.executablePath else {
@@ -119,25 +110,6 @@ func directoryExists(at path: String) -> Bool {
     return fileManager.fileExists(atPath: path, isDirectory: nil)
 }
 
-/// Clean up all stale /tmp/pearcleaner* directories
-/// Used before creating new temp directories to avoid conflicts from previous failed operations
-func cleanupPearcleanerTempDirs() {
-    let tmpDir = URL(fileURLWithPath: "/tmp")
-
-    guard let contents = try? FileManager.default.contentsOfDirectory(
-        at: tmpDir,
-        includingPropertiesForKeys: nil
-    ) else {
-        return
-    }
-
-    for item in contents where item.lastPathComponent.hasPrefix("pearcleaner") {
-        try? FileManager.default.removeItem(at: item)
-    }
-}
-
-
-
 // Open trash folder
 func openTrash() {
     if let trashURL = try? FileManager.default.url(for: .trashDirectory, in: .userDomainMask, appropriateFor: nil, create: false) {
@@ -147,134 +119,19 @@ func openTrash() {
 
 // Check if restricted app
 func isRestricted(atPath path: URL) -> Bool {
-    if path.path.contains("/Applications/Safari") || path.path.contains(Bundle.main.name) || path.path.contains("/Applications/Utilities") {
-        return true
-    } else {
-        return false
-    }
-}
-
-
-// Check app bundle architecture
-func checkAppBundleArchitecture(at appBundlePath: String) -> Arch {
-    return autoreleasepool {
-        let bundleURL = URL(fileURLWithPath: appBundlePath)
-        let infoPlistURL = bundleURL.appendingPathComponent("Contents/Info.plist")
-
-        // Read Info.plist in autoreleasepool to release immediately
-        let executableName: String? = autoreleasepool {
-            guard let infoDict = NSDictionary(contentsOf: infoPlistURL) as? [String: Any] else {
-                return nil
-            }
-            return infoDict["CFBundleExecutable"] as? String
-        }
-
-        guard let execName = executableName else {
-            return .empty
-        }
-
-        let executableURL = bundleURL.appendingPathComponent("Contents/MacOS").appendingPathComponent(execName)
-
-        // Use FileHandle to read only the header bytes needed for architecture detection
-        guard let fileHandle = try? FileHandle(forReadingFrom: executableURL) else {
-            return .empty
-        }
-        defer {
-            try? fileHandle.close()
-        }
-
-        // Read first 8 bytes for magic and initial header
-        guard let headerData = try? fileHandle.read(upToCount: 8), headerData.count >= 4 else {
-            return .empty
-        }
-
-        // Check for fat (universal) binary
-        let magic = headerData.prefix(4).withUnsafeBytes { $0.load(as: UInt32.self).bigEndian }
-        let FAT_MAGIC: UInt32 = 0xcafebabe
-
-        if magic == FAT_MAGIC {
-            // Fat binary - read architecture count
-            guard headerData.count >= 8 else { return .empty }
-            let numArchs = headerData.subdata(in: 4..<8).withUnsafeBytes { $0.load(as: UInt32.self).bigEndian }
-
-            // Read all architecture headers at once (20 bytes each)
-            let archHeadersSize = Int(numArchs) * 20
-            guard let archHeadersData = try? fileHandle.read(upToCount: archHeadersSize),
-                  archHeadersData.count == archHeadersSize else {
-                return .empty
-            }
-
-            var archs: [Arch] = []
-            var offset = 0
-            for _ in 0..<numArchs {
-                let archData = archHeadersData[offset..<(offset + 20)].withUnsafeBytes { ptr in
-                    FatArch(
-                        cpuType: ptr.load(fromByteOffset: 0, as: UInt32.self).bigEndian,
-                        cpuSubtype: ptr.load(fromByteOffset: 4, as: UInt32.self).bigEndian,
-                        offset: ptr.load(fromByteOffset: 8, as: UInt32.self).bigEndian,
-                        size: ptr.load(fromByteOffset: 12, as: UInt32.self).bigEndian,
-                        align: ptr.load(fromByteOffset: 16, as: UInt32.self).bigEndian
-                    )
-                }
-                if archData.cpuType == 0x0100000c { archs.append(.arm) }
-                else if archData.cpuType == 0x01000007 { archs.append(.intel) }
-                offset += 20
-            }
-            return archs.count == 1 ? archs.first! : .universal
-        } else {
-            // Single architecture Mach-O binary: read cpu type from header
-            guard headerData.count >= 8 else { return .empty }
-
-            // Check magic number for 64-bit Mach-O
-            let magic = headerData.prefix(4).withUnsafeBytes { $0.load(as: UInt32.self) }
-
-            if magic == 0xfeedfacf || magic == 0xcffaedfe {
-                // 64-bit Mach-O - read CPU type
-                let cputypeLittle = headerData.subdata(in: 4..<8).withUnsafeBytes { $0.load(as: UInt32.self) }
-                let cputypeBig = headerData.subdata(in: 4..<8).withUnsafeBytes { $0.load(as: UInt32.self).bigEndian }
-
-                // ARM64 detection
-                if cputypeLittle == 0x0100000c || cputypeBig == 0x0c000001 {
-                    return .arm
-                }
-                // x86_64 detection
-                else if cputypeLittle == 0x01000007 || cputypeBig == 0x07000001 {
-                    return .intel
-                }
-            } else if magic == 0xfeedface || magic == 0xcefaedfe {
-                // 32-bit Mach-O (less common)
-                let cputypeLittle = headerData.subdata(in: 4..<8).withUnsafeBytes { $0.load(as: UInt32.self) }
-                let cputypeBig = headerData.subdata(in: 4..<8).withUnsafeBytes { $0.load(as: UInt32.self).bigEndian }
-
-                // ARM64 and x86_64 with 32-bit magic (edge case)
-                if cputypeLittle == 0x0100000c || cputypeBig == 0x0c000001 {
-                    return .arm
-                }
-                else if cputypeLittle == 0x01000007 || cputypeBig == 0x07000001 {
-                    return .intel
-                }
-            }
-
-            return .empty
-        }
-    }
+    let candidate = path.standardizedFileURL.path
+    return candidate == Bundle.main.bundleURL.standardizedFileURL.path ||
+        candidate == "/Applications/Safari.app" ||
+        candidate == "/Applications/Utilities" || candidate.hasPrefix("/Applications/Utilities/") ||
+        candidate == "/System" || candidate.hasPrefix("/System/")
 }
 
 
 // Main function that now directly uses the Mach-O helper
 func thinAppBundleArchitecture(at appBundlePath: URL, of arch: Arch, multi: Bool = false, dryRun: Bool = false, showAlert: Bool = true) -> (Bool, [String: UInt64]?) {
-    // Reset bundle size to 0 before starting (only for real thinning)
-    if !dryRun {
-        updateOnMain {
-            if let index = AppState.shared.sortedApps.firstIndex(where: { $0.path == appBundlePath }) {
-                var updatedAppInfo = AppState.shared.sortedApps[index]
-                updatedAppInfo.bundleSize = 0
-                AppState.shared.sortedApps[index] = updatedAppInfo
-            }
-        }
-    }
-    
-    // Use privileged helper if installed and needed, otherwise fallback to bundle thinning
+    guard arch.supportsThinningTarget,
+          dryRun || checkAppBundleArchitecture(at: appBundlePath.path) == arch else { return (false, nil) }
+    // Keep the existing size until an actual change has been measured.
     var success: Bool
     var sizes: [String: UInt64]?
     
@@ -283,47 +140,28 @@ func thinAppBundleArchitecture(at appBundlePath: URL, of arch: Arch, multi: Bool
         let result = thinAppBundle(at: appBundlePath, dryRun: true)
         success = result.0
         sizes = result.1
-    } else if HelperToolManager.shared.isHelperToolInstalled {
-        // Use privileged bundle thinning - helper handles the entire bundle with elevated privileges
-        let semaphore = DispatchSemaphore(value: 0)
-        success = false
-        sizes = nil
-        
-        Task {
-            let result = await HelperToolManager.shared.runBundleThinning(bundlePath: appBundlePath.path)
-            success = result.0
-            if result.0, !result.2.isEmpty {
-                sizes = result.2
-            }
-            semaphore.signal()
-        }
-        semaphore.wait()
-        
-        if !success {
-            // Helper tool failed, fallback to bundle thinning
-            let result = thinAppBundle(at: appBundlePath)
-            success = result.0
-            sizes = result.1
-        }
     } else {
-        // No helper tool installed, use comprehensive bundle thinning
         let result = thinAppBundle(at: appBundlePath)
         success = result.0
         sizes = result.1
     }
 
-    // Update the app bundle timestamp to refresh Finder (only for real thinning)
+    // Only embedded frameworks might have changed. The host CPU cannot
+    // tell us which architectures the main executable still supports.
     if success && !dryRun {
+        let architecture = checkAppBundleArchitecture(at: appBundlePath.path)
         if !multi {
             // Update app sizes after lipo in sortedApps array and the AppInfo active object
-            AppState.shared.getBundleSize(for: AppState.shared.appInfo) { newSize in
-                let newFileSize = totalSizeOnDisk(for: AppState.shared.appInfo.path)
-                updateOnMain {
+            DispatchQueue.main.async {
+                let app = AppState.shared.appInfo
+                guard app.path == appBundlePath else { return }
+                AppState.shared.getBundleSize(for: app, force: true) { newSize in
+                    guard AppState.shared.appInfo.id == app.id else { return }
                     // Create a new appInfo instance with updated size values
                     var updatedAppInfo = AppState.shared.appInfo
                     updatedAppInfo.bundleSize = newSize
-                    updatedAppInfo.fileSize[AppState.shared.appInfo.path] = newFileSize
-                    updatedAppInfo.arch = isOSArm() ? .arm : .intel
+                    updatedAppInfo.fileSize[app.path] = newSize
+                    updatedAppInfo.arch = architecture
                     // Replace the whole appInfo object
                     AppState.shared.appInfo = updatedAppInfo
 
@@ -332,7 +170,7 @@ func thinAppBundleArchitecture(at appBundlePath: URL, of arch: Arch, multi: Bool
                         if let bundleSizes = sizes,
                            let preSize = bundleSizes["pre"],
                            let postSize = bundleSizes["post"] {
-                            let savingsPercentage = Int((Double(preSize - postSize) / Double(preSize)) * 100)
+                            let savingsPercentage = preSize > postSize ? Int(Double(preSize - postSize) / Double(preSize) * 100) : 0
                             let title = String(format: NSLocalizedString("Space Savings: %d%%", comment: "Lipo result title"), savingsPercentage)
                             let message = String(format: NSLocalizedString("Bundle thinning complete.\nTotal space saved from all binaries in bundle.", comment: "Lipo result message"))
                             showCustomAlert(title: title, message: message, style: .informational)
@@ -341,13 +179,13 @@ func thinAppBundleArchitecture(at appBundlePath: URL, of arch: Arch, multi: Bool
                 }
             }
         } else { // Update the appInfo in sortedApps array
-            let calculatedSize = totalSizeOnDisk(for: appBundlePath)
+            let calculatedSize = FileTreeSize.measure(appBundlePath) ?? totalSizeOnDisk(for: appBundlePath)
             DispatchQueue.main.async {
                 // Update the array
                 if let index = AppState.shared.sortedApps.firstIndex(where: { $0.path == appBundlePath }) {
                     var updatedAppInfo = AppState.shared.sortedApps[index]
                     updatedAppInfo.bundleSize = calculatedSize
-                    updatedAppInfo.arch = isOSArm() ? .arm : .intel
+                    updatedAppInfo.arch = architecture
                     AppState.shared.sortedApps[index] = updatedAppInfo
                 }
             }
@@ -382,7 +220,7 @@ func killApp(appId: String) async {
 //}
 
 
-func openAppSettingsWindow(tab: CurrentTabView? = nil, updater: Updater) {
+func openAppSettingsWindow(tab: CurrentTabView? = nil, updater: PersonalUpdater) {
     // Determine which tab to open:
     // 1. If caller explicitly passes a tab (not nil), use it and save as new preference
     // 2. Otherwise, check for saved tab preference
@@ -399,23 +237,26 @@ func openAppSettingsWindow(tab: CurrentTabView? = nil, updater: Updater) {
 
     // Note: Tab changes during use are handled by @AppStorage in SettingsView
 
+    let nativeSidebar = !ifOSBelow(macOS: 27)
     // Create SettingsView with environment objects
     let settingsView = SettingsView()
         .environmentObject(AppState.shared)
         .environmentObject(Locations())
         .environmentObject(FolderSettingsManager.shared)
         .environmentObject(updater)
-        .environmentObject(PermissionManager.shared)
-        .frame(width: 800, height: 710)
-        .navigationTitle("")
+        .environmentObject(PermissionManagerLocal.shared)
+        .frame(minWidth: nativeSidebar ? 760 : 800,
+               idealWidth: nativeSidebar ? 840 : 800,
+               minHeight: nativeSidebar ? 480 : 710,
+               idealHeight: nativeSidebar ? 680 : 710)
 
     // Open using WindowManager
     WindowManager.shared.open(
         id: "settings",
         with: settingsView,
-        width: 800,
-        height: 710,
-        resizable: false,
+        width: nativeSidebar ? 840 : 800,
+        height: nativeSidebar ? 680 : 710,
+        resizable: nativeSidebar,
         toolbarStyle: .unified
     )
 }
@@ -496,12 +337,12 @@ func showLocalized(url: URL) -> String {
 }
 
 extension URL {
-    func localizedName() -> String {
+    func localizedName(reportErrors: Bool = true) -> String {
         do {
             let resourceValues = try self.resourceValues(forKeys: [.localizedNameKey])
             return resourceValues.localizedName?.replacingOccurrences(of: ".app", with: "") ?? self.lastPathComponent.replacingOccurrences(of: ".app", with: "")
         } catch {
-            printOS("Error getting localized name: \(error)")
+            if reportErrors { printOS("Error getting localized name: \(error)") }
             return self.lastPathComponent.replacingOccurrences(of: ".app", with: "")
         }
     }
@@ -521,24 +362,15 @@ extension String {
 }
 
 extension String {
-    func pathWithArrows(separatorColor: Color = .secondary, separatorFont: Font = .caption) -> some View {
-        let components = self.dropFirst().components(separatedBy: "/").filter { !$0.isEmpty }
-
-        return HStack(spacing: 4) {
-            ForEach(Array(components.enumerated()), id: \.offset) { index, component in
-                Group {
-                    Text(component)
-
-                    if index < components.count - 1 {
-                        Image(systemName: "chevron.right")
-                            .font(separatorFont)
-                            .foregroundStyle(separatorColor)
-                    }
-                }
-                .lineLimit(1)
-                .truncationMode(.tail)
-            }
-        }
+    /// Preserve both ends of a long path in a narrow review column. One text
+    /// run also keeps VoiceOver and right-to-left truncation in path order.
+    func pathWithArrows() -> some View {
+        let path = (self as NSString).abbreviatingWithTildeInPath
+        let parts = path.split(separator: "/").joined(separator: "  ›  ")
+        return Text(verbatim: (path.hasPrefix("/") ? "/" : "") + parts)
+            .lineLimit(1)
+            .truncationMode(.middle)
+            .accessibilityLabel(Text(verbatim: path))
     }
 }
 
@@ -698,30 +530,6 @@ func formattedMDDate(from date: Date) -> String {
 
 
 
-// --- Extend String to remove periods, spaces and lowercase the string
-extension String {
-    func pearFormat() -> String {
-        // Optimized version: directly build result string without intermediate array
-        var result = ""
-        result.reserveCapacity(self.count) // Pre-allocate to avoid reallocation
-
-        // Iterate unicode scalars and append alphanumerics directly
-        for scalar in self.unicodeScalars {
-            if CharacterSet.alphanumerics.contains(scalar) {
-                result.unicodeScalars.append(scalar)
-            }
-        }
-
-        // Lowercase the result
-        result = result.lowercased()
-
-        // If the result is empty after processing, return the original string
-        // to avoid false matches with empty string comparisons
-        return result.isEmpty ? self : result
-    }
-}
-
-
 // --- Returns comma separated string as array of strings
 extension String {
     func toConditionFormat() -> [String] {
@@ -733,11 +541,11 @@ extension String {
 }
 
 func sendStartNotificationFW() {
-    DistributedNotificationCenter.default().postNotificationName(Notification.Name("Pearcleaner.StartFileWatcher"), object: nil, userInfo: nil, deliverImmediately: true)
+    DistributedNotificationCenter.default().postNotificationName(Notification.Name("PearReview.StartFileWatcher"), object: nil, userInfo: nil, deliverImmediately: true)
 }
 
 func sendStopNotificationFW() {
-    DistributedNotificationCenter.default().postNotificationName(Notification.Name("Pearcleaner.StopFileWatcher"), object: nil, userInfo: nil, deliverImmediately: true)
+    DistributedNotificationCenter.default().postNotificationName(Notification.Name("PearReview.StopFileWatcher"), object: nil, userInfo: nil, deliverImmediately: true)
 }
 
 func formatRelativeTime(_ date: Date) -> String {
@@ -787,14 +595,19 @@ func getSystemDebugString() -> String {
     let memoryUsage = result == KERN_SUCCESS ? formatBytes(Int64(taskInfo.resident_size)) : "unknown"
 
     // Full Disk Access status
-    let hasFullDiskAccess = FileManager.default.isReadableFile(atPath: "/Library/Application Support/com.apple.TCC/TCC.db")
+    let diskAccessStatus: String
+    if #available(macOS 27.0, *) {
+        diskAccessStatus = "Not verified; review System Settings and scan access issues"
+    } else {
+        diskAccessStatus = PermissionManagerLocal.shared.results?.fullDiskAccess.map { $0 ? "Granted" : "Not granted" } ?? "Not verified"
+    }
 
     return """
 
     ====================================
-    System & Pearcleaner Debug Info
+    System & Pear Review Debug Info
     ====================================
-    Pearcleaner Version: \(pcVersion) (Build \(pcBuild))
+    Pear Review Version: \(pcVersion) (Build \(pcBuild))
     Bundle ID: \(pcBundleID)
     Running Architecture: \(archRunning)
     Memory Usage: \(memoryUsage)
@@ -806,7 +619,7 @@ func getSystemDebugString() -> String {
     Processor Cores: \(processorCount) total, \(activeProcessorCount) active
     System Uptime: \(uptimeFormatted)
     ====================================
-    Full Disk Access: \(hasFullDiskAccess ? "✓ Granted" : "✗ Not Granted")
+    Full Disk Access: \(diskAccessStatus)
     ====================================
     Timestamp: \(Date().description)
     ====================================
@@ -837,35 +650,13 @@ func formatBytes(_ bytes: Int64) -> String {
 }
 
 // MARK: - Unified Privileged Command Execution
-/// Unified wrapper for executing privileged commands with automatic fallback
-/// Tries helper tool first if installed, falls back to Authorization Services (password prompt)
+/// Only the system authorization prompt is available for administrator operations.
 func runSUCommand(
     _ command: String,
     errorContext: String? = nil,
-    skipHelperCheck: Bool = false,
     throwOnFailure: Bool = false
 ) async throws -> (success: Bool, output: String) {
 
-    // Pattern 1: Skip helper check (for CLI diagnostics)
-    if skipHelperCheck {
-        let result = await HelperToolManager.shared.runCommand(command, skipHelperCheck: true)
-        return result
-    }
-    
-    // Pattern 2: Try helper if installed
-    if HelperToolManager.shared.isHelperToolInstalled {
-        let result = await HelperToolManager.shared.runCommand(command)
-        if result.0 {
-            return result
-        }
-
-        // Helper failed, log if errorContext provided
-        if let context = errorContext {
-            printOS("\(context): \(result.1)")
-        }
-    }
-
-    // Pattern 3: Fallback to Authorization Services (prompts for password)
     let (success, output) = performPrivilegedCommands(commands: command)
 
     // Log custom error if provided and command failed

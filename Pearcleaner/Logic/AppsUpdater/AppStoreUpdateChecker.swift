@@ -1,3 +1,4 @@
+// Modified for Pear Review. Only send Store updates to the system App Store.
 //
 //  AppStoreUpdateChecker.swift
 //  Pearcleaner
@@ -6,8 +7,6 @@
 //
 
 import Foundation
-import CommerceKit
-import StoreFoundation
 import AlinFoundation
 
 class AppStoreUpdateChecker {
@@ -140,7 +139,7 @@ class AppStoreUpdateChecker {
                 appStoreURL: appStoreInfo.appStoreURL,
                 status: .idle,
                 progress: 0.0,
-                isSelectedForUpdate: true,
+                isSelectedForUpdate: false,
                 releaseTitle: nil,
                 releaseDescription: appStoreInfo.releaseNotes,
                 releaseNotesLink: nil,

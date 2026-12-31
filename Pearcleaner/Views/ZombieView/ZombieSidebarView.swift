@@ -1,3 +1,4 @@
+// Modified for the personal Pear Review build on 2026-12-29.
 //
 //  ZombieSidebarView.swift
 //  Pearcleaner
@@ -10,215 +11,106 @@ import SwiftUI
 import AlinFoundation
 
 
-// Main zombie sidebar view
 struct ZombieSidebarView: View {
-    @Binding var infoSidebar: Bool
-    let displaySizeTotal: String
+    let displaySizeTotal: String?
     let selectedCount: Int
     let totalCount: Int
     @ObservedObject var fsm: FolderSettingsManager
-    @Binding var memoizedFiles: [URL]
-    let onRestoreFile: (URL) -> Void
-    @Environment(\.colorScheme) var colorScheme
 
     var body: some View {
-        if infoSidebar {
-            HStack {
-                Spacer()
-
-                VStack(alignment: .leading, spacing: 12) {
-                    ZombieSizeInfoSection(displaySizeTotal: displaySizeTotal, selectedCount: selectedCount, totalCount: totalCount)
-                    Divider()
-                    ZombieExcludedPathsSection(fsm: fsm, memoizedFiles: $memoizedFiles, onRestoreFile: onRestoreFile)
-                    Spacer()
-                    ZombieSidebarFooter()
+        VStack(alignment: .leading, spacing: 16) {
+            if let displaySizeTotal {
+                VStack(alignment: .leading, spacing: 8) {
+                    LabeledContent("Total Size:", value: displaySizeTotal)
+                    LabeledContent("Selected Items:", value: "\(selectedCount) / \(totalCount)")
+                        .accessibilityValue(Text("\(selectedCount) of \(totalCount) selected"))
                 }
-                .padding()
-                .frame(width: 280)
-                .ifGlassSidebar()
-                .padding([.trailing, .bottom], 20)
+                .monospacedDigit()
+                Divider()
             }
-            .background(.black.opacity(0.00000000001))
-            .transition(.move(edge: .trailing))
-            .onTapGesture {
-                infoSidebar = false
-            }
+            ZombieExcludedPathsSection(fsm: fsm)
         }
+        .padding()
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 }
 
-// Size info component
-struct ZombieSizeInfoSection: View {
-    let displaySizeTotal: String
-    let selectedCount: Int
-    let totalCount: Int
-    @Environment(\.colorScheme) var colorScheme
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 0) {
-                Text("Total Size:")
-                    .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-                Spacer()
-                Text(displaySizeTotal)
-                    .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-            }
-
-            HStack(spacing: 0) {
-                Text("Selected Items:")
-                    .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-                Spacer()
-                Text(verbatim: "\(selectedCount) / \(totalCount)")
-                    .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-            }
-        }
-    }
-}
-
-// Excluded paths section component
 struct ZombieExcludedPathsSection: View {
+    @ObservedObject private var storage = ZombieFileStorage.shared
     @ObservedObject var fsm: FolderSettingsManager
-    @Binding var memoizedFiles: [URL]
-    let onRestoreFile: (URL) -> Void
-    @Environment(\.colorScheme) var colorScheme
-    
-    private var sortedExcludedPaths: [String] {
-        fsm.fileFolderPathsZ.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
-    }
+    @AppStorage("settings.interface.scrollIndicators") private var scrollIndicators = false
 
     var body: some View {
+        let paths = Set(fsm.fileFolderPathsZ + storage.linkedPaths)
+            .sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
         VStack(alignment: .leading, spacing: 8) {
             Text("Excluded Paths")
-                .font(.subheadline)
-                .fontWeight(.medium)
-                .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-
-            if fsm.fileFolderPathsZ.isEmpty {
-                Text("No paths excluded or linked to an app")
-                    .font(.caption)
-                    .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                    .italic()
+                .font(.headline)
+                .accessibilityAddTraits(.isHeader)
+            if paths.isEmpty {
+                Text("No paths excluded or linked to an app").foregroundStyle(.secondary)
             } else {
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 4) {
-                        ForEach(sortedExcludedPaths, id: \.self) { path in
-                            ZombieExcludedPathRow(path: path, fsm: fsm, memoizedFiles: $memoizedFiles, onRestoreFile: onRestoreFile)
+                    LazyVStack(alignment: .leading, spacing: 8) {
+                        ForEach(paths, id: \.self) { path in
+                            ZombieExcludedPathRow(path: path, fsm: fsm)
+                            if path != paths.last { Divider() }
                         }
                     }
                 }
+                .scrollIndicators(scrollIndicators ? .automatic : .never)
             }
         }
     }
 }
 
-// Individual excluded path row component
 struct ZombieExcludedPathRow: View {
     @EnvironmentObject var appState: AppState
-    @Environment(\.colorScheme) var colorScheme
     let path: String
     @ObservedObject var fsm: FolderSettingsManager
-    @Binding var memoizedFiles: [URL]
-    let onRestoreFile: (URL) -> Void
-    @State private var isHovered = false
-    
-    private var associationInfo: (isAssociated: Bool, appName: String?) {
-        let pathURL = URL(fileURLWithPath: path)
-        for (appPath, associatedFiles) in ZombieFileStorage.shared.associatedFiles {
-            if associatedFiles.contains(pathURL) {
-                // File is associated, now get the app name
-                let appName = appState.sortedApps.first(where: { $0.path == appPath })?.appName
-                ?? appPath.lastPathComponent.replacingOccurrences(of: ".app", with: "")
-                return (true, appName)
-            }
-        }
-        return (false, nil)
-    }
+    @ObservedObject private var storage = ZombieFileStorage.shared
 
     var body: some View {
-        HStack {
-            HStack(spacing: 4) {
-
-                VStack(alignment: .leading, spacing: 1) {
-                    HStack(spacing: 4) {
-                        Text(URL(fileURLWithPath: path).lastPathComponent)
-                            .font(.caption)
-                            .lineLimit(1)
-                            .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-
-                        // Show link icon if this path is associated
-                        if associationInfo.isAssociated {
-                            Image(systemName: "link")
-                                .font(.caption2)
-                                .foregroundStyle(ThemeColors.shared(for: colorScheme).accent)
-                        }
-
-                        // Show associated app name in parentheses
-                        if let appName = associationInfo.appName {
-                            Text(verbatim: "(\(appName))")
-                                .font(.caption2)
-                                .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                                .lineLimit(1)
-                        }
-                    }
-                    .onHover { hovered in
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            isHovered = hovered
-                        }
-                    }
-                    
-                    if isHovered {
-                        Text(path)
-                            .font(.caption2)
-                            .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                            .lineLimit(nil)
-                            .transition(.opacity.combined(with: .move(edge: .top)))
-                    }
+        let owner = storage.owners(of: path).first
+        let name = owner.map { key in
+            appState.sortedApps.first { ScanPath.key($0.path.path) == key }?.appName
+                ?? URL(fileURLWithPath: key, isDirectory: true).deletingPathExtension().lastPathComponent
+        }
+        let action: LocalizedStringKey = owner == nil ? "Remove from exclusion list" : "Remove association and exclusion"
+        HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(verbatim: (path as NSString).lastPathComponent)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                path.pathWithArrows()
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                if let name {
+                    Label(name, systemImage: "link")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .help(name)
                 }
             }
-            
-            Spacer()
-            
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .help(path)
+            .accessibilityElement(children: .combine)
+
             Button {
-                let pathURL = URL(fileURLWithPath: path)
-                
-                // Remove from exclusion list
-                fsm.removePathZ(path)
-                
-                // If this was an associated file, also remove the association
-                if associationInfo.isAssociated {
-                    // Find which app this is associated with and remove the association
-                    for (appPath, associatedFiles) in ZombieFileStorage.shared.associatedFiles {
-                        if associatedFiles.contains(pathURL) {
-                            ZombieFileStorage.shared.removeAssociation(appPath: appPath, zombieFilePath: pathURL)
-                            break
-                        }
-                    }
+                if let owner {
+                    storage.removeAssociation(appPath: URL(fileURLWithPath: owner, isDirectory: true),
+                                              zombieFilePath: URL(fileURLWithPath: path, isDirectory: false))
                 }
-                
-                // Restore file to memoized list
-                onRestoreFile(pathURL)
+                if storage.owners(of: path).isEmpty { fsm.removePathZ(path) }
             } label: {
-                Image(systemName: "minus.circle")
-                    .foregroundStyle(.red)
+                Label(action, systemImage: "minus.circle")
+                    .labelStyle(.iconOnly)
             }
             .buttonStyle(.borderless)
-            .help(associationInfo.isAssociated ? "Remove association and exclusion" : "Remove from exclusion list")
+            .help(Text(action))
+            .accessibilityValue(Text(verbatim: path))
         }
-        .padding(8)
-        .background(ThemeColors.shared(for: colorScheme).secondaryText.opacity(0.1))
-        .cornerRadius(6)
-    }
-}
-
-// Footer component
-struct ZombieSidebarFooter: View {
-    var body: some View {
-        @Environment(\.colorScheme) var colorScheme
-        HStack {
-            Text("Click to dismiss")
-                .font(.caption)
-                .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-            Spacer()
-        }
+        .padding(.vertical, 2)
     }
 }

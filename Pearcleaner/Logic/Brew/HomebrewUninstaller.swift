@@ -1,3 +1,4 @@
+// Modified for the personal Pear Review build on 2026-12-29.
 //
 //  HomebrewUninstaller.swift
 //  Pearcleaner
@@ -40,7 +41,7 @@ class HomebrewUninstaller {
                     } catch {
                         // Fallback to brew info command (slower but works if receipt missing)
                         UpdaterDebugLogger.shared.log(.homebrew, "  INSTALL_RECEIPT.json not found, falling back to brew info")
-                        let arguments = ["info", "--json=v2", name]
+                        let arguments = ["info", "--cask", "--json=v2", name]
                         let result = try await HomebrewController.shared.runBrewCommand(arguments)
 
                         guard let jsonData = result.output.data(using: String.Encoding.utf8) else {
@@ -336,7 +337,7 @@ class HomebrewUninstaller {
 
     private func uninstallFormula(name: String, info: [String: Any]) async throws {
         // Try using brew uninstall command first (proper uninstall with symlink cleanup)
-        let arguments = ["uninstall", name, "--force"]
+        let arguments = ["uninstall", "--formula", "--force", name]
 
         do {
             let result = try await HomebrewController.shared.runBrewCommand(arguments)

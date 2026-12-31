@@ -1,3 +1,4 @@
+// Modified for the personal Pear Review build on 2026-12-29.
 //
 //  SearchInstallSection.swift
 //  Pearcleaner
@@ -25,26 +26,160 @@ enum BrewPackageSortOption: String, CaseIterable {
     }
 }
 
-struct SearchInstallSection: View {
-    let onPackageSelected: (HomebrewSearchResult, Bool) -> Void
+// A package can appear in two sections and a tap can reuse a core token.
+// The catalog's UUID changes on refresh and a short packageID omits the tap.
+private struct BrewListKey: Hashable {
+    let name: String
+    let isCask: Bool
+    let tap: String?
+}
 
+private extension HomebrewSearchResult {
+    var listKey: BrewListKey { BrewListKey(name: name, isCask: isCask, tap: tap) }
+}
+
+private struct BrewSelection: Hashable {
+    let section: InstalledCategory
+    let package: BrewListKey
+}
+
+// An unqualified catalog row belongs to Homebrew's default tap. A short
+// token identifies a directory on disk, but not which source owns it.
+private enum BrewInstallation {
+    case absent
+    case installed(InstalledPackage)
+    case differentSource
+
+    var package: InstalledPackage? {
+        if case .installed(let package) = self { return package }
+        return nil
+    }
+
+    var canInstall: Bool {
+        if case .absent = self { return true }
+        return false
+    }
+
+    var hasConflict: Bool {
+        if case .differentSource = self { return true }
+        return false
+    }
+
+    static func source(name: String, isCask: Bool, tap: String?) -> String? {
+        guard !name.isEmpty else { return nil }
+        let source = tap?.lowercased()
+        guard name.contains("/") else { return source ?? (isCask ? "homebrew/cask" : "homebrew/core") }
+        let parts = name.split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 3, !parts.contains(where: \.isEmpty) else { return nil }
+        let qualified = parts.prefix(2).joined(separator: "/").lowercased()
+        guard source == nil || source == qualified else { return nil }
+        return qualified
+    }
+
+    static func resolve(name: String, isCask: Bool, tap: String?, in rows: [InstalledPackage]) -> Self {
+        let token = HomebrewPackageID(name: name, isCask: isCask).name
+        guard let requested = source(name: name, isCask: isCask, tap: tap) else { return .differentSource }
+        let suffix = "/" + token
+        guard let installed = rows.first(where: {
+            $0.isCask == isCask && ($0.name == token || $0.name.hasSuffix(suffix))
+        }) else { return .absent }
+        guard source(name: installed.name, isCask: isCask, tap: installed.tap) == requested else {
+            return .differentSource
+        }
+        return .installed(installed)
+    }
+
+    @MainActor
+    static func resolve(name: String, isCask: Bool, tap: String? = nil, in manager: HomebrewManager) -> Self {
+        resolve(name: name, isCask: isCask, tap: tap, in: isCask ? manager.installedCasks : manager.installedFormulae)
+    }
+}
+
+private extension HomebrewSearchResult {
+    @MainActor
+    func installation(in manager: HomebrewManager) -> BrewInstallation {
+        BrewInstallation.resolve(name: name, isCask: isCask, tap: tap, in: manager)
+    }
+}
+
+// InstalledPackage equality intentionally ignores the receipt and version.
+// An asynchronous measurement must only update the exact row that started it.
+private struct BrewReceipt: Equatable {
+    let id: UUID
+    let version: String?
+
+    init(_ package: InstalledPackage) {
+        id = package.id
+        version = package.version
+    }
+
+    func index(in packages: [InstalledPackage]) -> Int? {
+        guard !Task.isCancelled else { return nil }
+        return packages.firstIndex { $0.id == id && $0.version == version }
+    }
+}
+
+private struct BrewSourceNotice: View {
+    var body: some View {
+        Label("Installed from another source. Manage this package in Installed.", systemImage: "exclamationmark.triangle")
+            .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+private struct BrewGroup: Identifiable {
+    let id: InstalledCategory
+    let packages: [HomebrewSearchResult]
+
+    var title: LocalizedStringKey {
+        switch id {
+        case .outdated: return "Available updates"
+        case .formulae: return "Formula packages"
+        case .casks: return "Cask packages"
+        }
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func onPackageReturn(_ action: @escaping () -> Bool) -> some View {
+        if #available(macOS 14.0, *) {
+            onKeyPress(.return) { action() ? .handled : .ignored }
+        } else {
+            self
+        }
+    }
+}
+
+struct SearchInstallSection: View {
+    @Binding var inspectedPackage: HomebrewSearchResult?
+    @Binding var inspectorVisible: Bool
     @EnvironmentObject var brewManager: HomebrewManager
     @EnvironmentObject var appState: AppState
-    @Environment(\.colorScheme) var colorScheme
-    @State private var searchQuery: String = ""
+    @State private var searchQuery = ""
     @State private var searchType: HomebrewSearchType = .installed
-    @State private var installedCollapsedCategories: Set<String> = []
-    @State private var availableCollapsedCategories: Set<String> = []
-    @State private var updatingPackages: Set<String> = []
+    @State private var installedCollapsed: Set<InstalledCategory> = []
+    @State private var availableCollapsed: Set<InstalledCategory> = []
+    @State private var searchCollapsed: Set<InstalledCategory> = []
+    @State private var selection: BrewSelection?
+    @State private var beforeSearch: (selection: BrewSelection, inspector: Bool)?
+    @FocusState private var listFocused: Bool
+    @State private var pendingSubmit: CatalogQuery?
+    @State private var updatingPackages: Set<HomebrewPackageID> = []
     @State private var isUpdatingAll: Bool = false
     @AppStorage("settings.interface.scrollIndicators") private var scrollIndicators: Bool = false
-    @AppStorage("settings.interface.animationEnabled") private var animationEnabled: Bool = true
     @AppStorage("settings.brew.showOnlyInstalledOnRequest") private var showOnlyInstalledOnRequest: Bool = false
-    @State private var formulaeSortOption: BrewPackageSortOption = .name
-    @State private var casksSortOption: BrewPackageSortOption = .name
+    @State private var sortOptions: [InstalledCategory: BrewPackageSortOption] = [:]
+
+    private var term: String { searchQuery.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    // Searching temporarily reveals groups without changing either tab's disclosure state.
+    private var collapsed: Binding<Set<InstalledCategory>> {
+        if !term.isEmpty { return $searchCollapsed }
+        return searchType == .installed ? $installedCollapsed : $availableCollapsed
+    }
 
     /// Helper to match search query against package name, displayName, and description
-    private func matchesSearchQuery(_ package: HomebrewSearchResult, query: String) -> Bool {
+    private nonisolated static func matchesSearchQuery(_ package: HomebrewSearchResult, query: String) -> Bool {
         // Search in name (brew ID)
         if package.name.localizedCaseInsensitiveContains(query) {
             return true
@@ -60,20 +195,32 @@ struct SearchInstallSection: View {
         return false
     }
 
-    private var displayedResults: [HomebrewSearchResult] {
-        if searchType == .available {
-            // Flat list for Available tab - all packages combined
-            let allPackages = brewManager.allAvailableFormulae + brewManager.allAvailableCasks
+    private struct SelectionState: Equatable {
+        let selection: BrewSelection?
+        let package: UUID?
+    }
 
-            if searchQuery.isEmpty {
-                return allPackages
-            } else {
-                return allPackages.filter { matchesSearchQuery($0, query: searchQuery) }
-            }
-        } else {
-            // Installed uses categorized view
-            return []
+    private struct CatalogQuery: Equatable {
+        let text: String
+        let revision: Int
+    }
+
+    @State private var matches: (query: CatalogQuery, formulae: [HomebrewSearchResult], casks: [HomebrewSearchResult])?
+
+    private var catalogQuery: CatalogQuery? {
+        guard searchType == .available, !term.isEmpty, !brewManager.availableByCategory.isEmpty else { return nil }
+        return CatalogQuery(text: term, revision: brewManager.catalogRevision)
+    }
+
+    private var searchPending: Bool { catalogQuery != nil && catalogQuery != matches?.query }
+
+    private nonisolated static func filter(_ rows: [HomebrewSearchResult], text: String) async -> [HomebrewSearchResult] {
+        var results: [HomebrewSearchResult] = []
+        for (index, row) in rows.enumerated() {
+            if index.isMultiple(of: 128) && Task.isCancelled { return [] }
+            if matchesSearchQuery(row, query: text) { results.append(row) }
         }
+        return results
     }
 
     private func updateAllOutdated(packages: [HomebrewSearchResult]) {
@@ -81,338 +228,360 @@ struct SearchInstallSection: View {
             isUpdatingAll = true
             defer { isUpdatingAll = false }
 
-            var updatedPackageNames: [String] = []
+            var updatedPackages: [HomebrewPackageID] = []
 
             for package in packages {
+                guard package.installation(in: brewManager).package != nil else { continue }
                 printOS("Starting update for: \(package.name)")
-                updatingPackages.insert(package.name)
+                updatingPackages.insert(package.packageID)
 
                 do {
-                    try await HomebrewController.shared.upgradePackage(name: package.name)
+                    try await HomebrewController.shared.upgradePackage(name: package.name, cask: package.isCask)
                     printOS("Successfully updated: \(package.name)")
-                    updatedPackageNames.append(package.name)
-
-                    // Remove from outdated map and category immediately
-                    let shortName = package.name.components(separatedBy: "/").last ?? package.name
-                    brewManager.outdatedPackagesMap.removeValue(forKey: package.name)
-                    brewManager.outdatedPackagesMap.removeValue(forKey: shortName)
-                    brewManager.installedByCategory[.outdated]?.removeAll { $0.name == package.name || $0.name == shortName }
+                    if package.installation(in: brewManager).package != nil {
+                        updatedPackages.append(package.packageID)
+                        brewManager.markUpdated(package.packageID)
+                    }
                 } catch {
                     printOS("Error updating package \(package.name): \(error)")
                 }
 
-                updatingPackages.remove(package.name)
+                updatingPackages.remove(package.packageID)
                 printOS("Finished update for: \(package.name)")
             }
 
             printOS("All updates complete. Refreshing updated packages...")
             // Targeted refresh - only update the packages that were upgraded (much faster than full scan)
-            await brewManager.refreshSpecificPackages(updatedPackageNames)
+            await brewManager.refreshSpecificPackages(updatedPackages)
         }
     }
 
 
-    private func toggleCategoryCollapse(for category: String, tab: HomebrewSearchType) {
-        if tab == .installed {
-            if installedCollapsedCategories.contains(category) {
-                installedCollapsedCategories.remove(category)
-            } else {
-                installedCollapsedCategories.insert(category)
+    private var searchText: Binding<String> {
+        Binding(get: { searchQuery }) { value in
+            let newTerm = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            if term.isEmpty, !newTerm.isEmpty, let selection {
+                beforeSearch = (selection, inspectorVisible)
+            } else if newTerm.isEmpty, let saved = beforeSearch {
+                selection = saved.selection
+                inspectorVisible = saved.inspector
+                beforeSearch = nil
             }
-        } else {
-            if availableCollapsedCategories.contains(category) {
-                availableCollapsedCategories.remove(category)
-            } else {
-                availableCollapsedCategories.insert(category)
+            if newTerm != term {
+                pendingSubmit = nil
+                searchCollapsed.removeAll()
             }
+            searchQuery = value
         }
     }
 
-    @ViewBuilder
-    private var searchBar: some View {
+    private func submitSearch(in groups: [BrewGroup]) {
+        guard !term.isEmpty else { return }
+        if searchPending {
+            pendingSubmit = catalogQuery
+            return
+        }
+        guard let group = groups.first, let first = group.packages.first else { return }
+        collapsed.wrappedValue.remove(group.id)
+        selection = BrewSelection(section: group.id, package: first.listKey)
+        listFocused = true
+    }
+
+    private var packagePicker: some View {
+        Picker("Packages", selection: $searchType) {
+            ForEach(HomebrewSearchType.allCases, id: \.self) { type in
+                Text(LocalizedStringKey(type.rawValue)).tag(type)
+            }
+        }
+        .labelsHidden()
+    }
+
+    private func searchBar(groups: [BrewGroup]) -> some View {
         HStack(spacing: 12) {
-            // Search field
-            HStack {
-                Image(systemName: "magnifyingglass")
-                    .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-
-                TextField("Search...", text: $searchQuery)
-                    .textFieldStyle(.plain)
-                    .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-
-                if !searchQuery.isEmpty {
-                    Button {
-                        searchQuery = ""
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .controlGroup(Capsule(style: .continuous), level: .primary)
-
-            // Search type picker
-            Picker("", selection: $searchType) {
-                ForEach(HomebrewSearchType.allCases, id: \.self) { type in
-                    Text(type.rawValue).tag(type)
-                }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .fixedSize()
-            .onChange(of: searchType) { _ in
-                // Clear search when switching tabs
-                searchQuery = ""
+            UtilitySearchBar(text: searchText, submit: { submitSearch(in: groups) })
+                .frame(minWidth: 140, idealWidth: 280, maxWidth: 360)
+            Spacer(minLength: 0)
+            ViewThatFits(in: .horizontal) {
+                packagePicker.pickerStyle(.segmented).fixedSize()
+                packagePicker.pickerStyle(.menu)
             }
         }
         .padding(.horizontal, 20)
-        .padding(.top, 10)
+        .padding(.top, 12)
+        .onChange(of: searchType) { _ in
+            beforeSearch = nil
+            selection = nil
+            inspectorVisible = false
+            searchText.wrappedValue = ""
+        }
+        .onChange(of: matches?.query) { value in
+            guard let value, value == pendingSubmit, value == catalogQuery else { return }
+            pendingSubmit = nil
+            submitSearch(in: groups)
+        }
     }
 
-    private var resultsCountBar: some View {
-        HStack {
-            let totalCount = searchType == .installed
-                ? (brewManager.installedFormulae.count + brewManager.installedCasks.count)
-                : (brewManager.allAvailableFormulae.count + brewManager.allAvailableCasks.count)
+    private var installedResults: [InstalledCategory: [HomebrewSearchResult]] {
+        guard searchType == .installed else { return [:] }
+        var rows = brewManager.installedByCategory
+        if !term.isEmpty {
+            rows = rows.mapValues { $0.filter { Self.matchesSearchQuery($0, query: term) } }
+        }
+        if showOnlyInstalledOnRequest {
+            let requested = Set(brewManager.installedFormulae.filter(\.installedOnRequest).map(\.name))
+            rows[.formulae] = rows[.formulae]?.filter { requested.contains($0.name) }
+        }
+        return rows
+    }
 
-            Text("\(totalCount) package\(totalCount == 1 ? "" : "s")")
-                .font(.caption)
-                .monospacedDigit()
-                .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-
-            // Show outdated count for Installed tab
-            if searchType == .installed {
-                let outdatedCount = brewManager.outdatedPackagesMap.count
-                if outdatedCount > 0 {
-                    Text(verbatim: "|")
-                        .font(.caption)
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-
-                    Text("\(outdatedCount) outdated")
-                        .font(.caption)
-                        .monospacedDigit()
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                }
+    private var groups: [BrewGroup] {
+        if searchType == .available {
+            // Never offer actions on rows from a previous query or catalog.
+            let query = catalogQuery
+            let current = matches?.query == query ? matches : nil
+            let formulae = query == nil ? brewManager.allAvailableFormulae : current?.formulae ?? []
+            let casks = query == nil ? brewManager.allAvailableCasks : current?.casks ?? []
+            return [BrewGroup(id: .formulae, packages: formulae), BrewGroup(id: .casks, packages: casks)]
+                .filter { !$0.packages.isEmpty }
+        }
+        let installed = installedResults
+        var sizes: [HomebrewPackageID: Int64] = [:]
+        if sortOptions.values.contains(.size) {
+            for item in brewManager.allPackages { sizes[item.packageID] = item.sizeBytes ?? 0 }
+        }
+        return InstalledCategory.allCases.compactMap { category in
+            guard var rows = installed[category], !rows.isEmpty else { return nil }
+            if sortOptions[category] == .size {
+                rows.sort { (sizes[$0.packageID] ?? 0) > (sizes[$1.packageID] ?? 0) }
             }
+            return BrewGroup(id: category, packages: rows)
+        }
+    }
 
-            if (searchType == .installed && brewManager.isLoadingPackages) ||
-               (searchType == .available && brewManager.isLoadingAvailablePackages) {
-                Text("Loading...")
-                    .font(.caption)
-                    .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
+    private var isLoading: Bool {
+        searchType == .installed
+            ? brewManager.isLoadingPackages || brewManager.isLoadingOutdated
+            : brewManager.isLoadingAvailablePackages || searchPending
+    }
+
+    private func resultSummary(_ groups: [BrewGroup]) -> some View {
+        let total = groups.reduce(0) { $0 + ($1.id == .outdated ? 0 : $1.packages.count) }
+        return HStack(spacing: 8) {
+            if total > 0 {
+                Text(total == 1 ? LocalizedStringKey("1 package") : "\(total) packages")
+                    .monospacedDigit()
+                    .foregroundStyle(ThemeColors.metadataLabel)
             }
-
+            if isLoading {
+                ProgressView().controlSize(.small).accessibilityLabel("Loading packages...")
+            }
             Spacer()
+            if searchType == .installed {
+                Toggle("Installed on request", isOn: $showOnlyInstalledOnRequest)
+                    .toggleStyle(.checkbox)
+                    .help("Show only formulae installed on request (not as dependencies)")
+            }
         }
         .padding(.horizontal, 20)
-        .padding(.vertical, 10)
+        .padding(.vertical, 8)
     }
 
-    @ViewBuilder
-    private var listContent: some View {
-        GeometryReader { geometry in
-                    // Results List (full width)
-                    VStack(alignment: .leading, spacing: 0) {
-                        // Results or loading state
-                        if ((searchType == .installed && brewManager.installedFormulae.isEmpty && brewManager.installedCasks.isEmpty) || (searchType == .available && displayedResults.isEmpty)) && !searchQuery.isEmpty {
-                            VStack(alignment: .center) {
-                                Spacer()
-                                Image(systemName: "exclamationmark.magnifyingglass")
-                                    .font(.system(size: 50))
-                                    .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                                Text("No results found")
-                                    .font(.title2)
-                                    .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                                Text("Try a different search term")
-                                    .font(.caption)
-                                    .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                                Spacer()
-                            }
-                            .frame(maxWidth: .infinity)
-                        } else {
-                            ScrollView {
-                                LazyVStack(spacing: 8) {
-                                    if searchType == .installed {
-                                        // Show categorized view for installed packages (matches Updater view pattern)
-                                        // Outdated category
-                                        let outdatedPackages = brewManager.installedByCategory[.outdated] ?? []
-                                        let filteredOutdated = searchQuery.isEmpty ? outdatedPackages : outdatedPackages.filter { matchesSearchQuery($0, query: searchQuery) }
-
-                                        // Calculate which category is actually first (visible)
-                                        let isOutdatedVisible = !filteredOutdated.isEmpty
-
-                                        if isOutdatedVisible {
-                                            InstalledCategoryView(
-                                                category: .outdated,
-                                                packages: filteredOutdated,
-                                                isLoading: brewManager.isLoadingOutdated,
-                                                collapsed: installedCollapsedCategories.contains("Outdated"),
-                                                onToggle: {
-                                                    guard !filteredOutdated.isEmpty && !brewManager.isLoadingOutdated else { return }
-                                                    withAnimation(.easeInOut(duration: animationEnabled ? 0.3 : 0)) {
-                                                        toggleCategoryCollapse(for: "Outdated", tab: .installed)
-                                                    }
-                                                },
-                                                isFirst: true,
-                                                onPackageSelected: onPackageSelected,
-                                                updatingPackages: updatingPackages,
-                                                brewManager: brewManager,
-                                                onUpdateAll: filteredOutdated.count > 1 ? {
-                                                    updateAllOutdated(packages: filteredOutdated)
-                                                } : nil,
-                                                colorScheme: colorScheme,
-                                                showOnlyInstalledOnRequest: $showOnlyInstalledOnRequest,
-                                                sortOption: $formulaeSortOption
-                                            )
-                                        }
-
-                                        // Formulae category
-                                        let formulaePackages = brewManager.installedByCategory[.formulae] ?? []
-                                        let searchFiltered = searchQuery.isEmpty ? formulaePackages : formulaePackages.filter { matchesSearchQuery($0, query: searchQuery) }
-                                        let filteredFormulae = showOnlyInstalledOnRequest ? searchFiltered.filter { package in
-                                            brewManager.installedFormulae.first(where: { $0.name == package.name })?.installedOnRequest == true
-                                        } : searchFiltered
-
-                                        InstalledCategoryView(
-                                            category: .formulae,
-                                            packages: filteredFormulae,
-                                            isLoading: brewManager.isLoadingPackages,
-                                            collapsed: installedCollapsedCategories.contains("Formulae"),
-                                            onToggle: {
-                                                guard !filteredFormulae.isEmpty && !brewManager.isLoadingPackages else { return }
-                                                withAnimation(.easeInOut(duration: animationEnabled ? 0.3 : 0)) {
-                                                    toggleCategoryCollapse(for: "Formulae", tab: .installed)
-                                                }
-                                            },
-                                            isFirst: !isOutdatedVisible,
-                                            onPackageSelected: onPackageSelected,
-                                            updatingPackages: updatingPackages,
-                                            brewManager: brewManager,
-                                            onUpdateAll: nil,
-                                            colorScheme: colorScheme,
-                                            showOnlyInstalledOnRequest: $showOnlyInstalledOnRequest,
-                                            sortOption: $formulaeSortOption
-                                        )
-
-                                        // Casks category
-                                        let casksPackages = brewManager.installedByCategory[.casks] ?? []
-                                        let filteredCasks = searchQuery.isEmpty ? casksPackages : casksPackages.filter { matchesSearchQuery($0, query: searchQuery) }
-
-                                        InstalledCategoryView(
-                                            category: .casks,
-                                            packages: filteredCasks,
-                                            isLoading: brewManager.isLoadingPackages,
-                                            collapsed: installedCollapsedCategories.contains("Casks"),
-                                            onToggle: {
-                                                guard !filteredCasks.isEmpty && !brewManager.isLoadingPackages else { return }
-                                                withAnimation(.easeInOut(duration: animationEnabled ? 0.3 : 0)) {
-                                                    toggleCategoryCollapse(for: "Casks", tab: .installed)
-                                                }
-                                            },
-                                            isFirst: false,
-                                            onPackageSelected: onPackageSelected,
-                                            updatingPackages: updatingPackages,
-                                            brewManager: brewManager,
-                                            onUpdateAll: nil,
-                                            colorScheme: colorScheme,
-                                            showOnlyInstalledOnRequest: $showOnlyInstalledOnRequest,
-                                            sortOption: $casksSortOption
-                                        )
-                                    } else {
-                                        // Show categorized view for Available tab (matches Installed/Updater view pattern)
-                                        // Formulae category
-                                        let formulaePackages = brewManager.availableByCategory[.formulae] ?? []
-                                        let filteredFormulae = searchQuery.isEmpty ? formulaePackages : formulaePackages.filter { matchesSearchQuery($0, query: searchQuery) }
-
-                                        if !filteredFormulae.isEmpty {
-                                            AvailableCategoryView(
-                                                category: .formulae,
-                                                packages: filteredFormulae,
-                                                collapsed: availableCollapsedCategories.contains("Formulae"),
-                                                onToggle: {
-                                                    withAnimation(.easeInOut(duration: animationEnabled ? 0.3 : 0)) {
-                                                        toggleCategoryCollapse(for: "Formulae", tab: .available)
-                                                    }
-                                                },
-                                                isFirst: true,
-                                                onPackageSelected: onPackageSelected,
-                                                updatingPackages: updatingPackages,
-                                                brewManager: brewManager,
-                                                colorScheme: colorScheme
-                                            )
-                                        }
-
-                                        // Casks category
-                                        let casksPackages = brewManager.availableByCategory[.casks] ?? []
-                                        let filteredCasks = searchQuery.isEmpty ? casksPackages : casksPackages.filter { matchesSearchQuery($0, query: searchQuery) }
-
-                                        if !filteredCasks.isEmpty {
-                                            AvailableCategoryView(
-                                                category: .casks,
-                                                packages: filteredCasks,
-                                                collapsed: availableCollapsedCategories.contains("Casks"),
-                                                onToggle: {
-                                                    withAnimation(.easeInOut(duration: animationEnabled ? 0.3 : 0)) {
-                                                        toggleCategoryCollapse(for: "Casks", tab: .available)
-                                                    }
-                                                },
-                                                isFirst: false,
-                                                onPackageSelected: onPackageSelected,
-                                                updatingPackages: updatingPackages,
-                                                brewManager: brewManager,
-                                                colorScheme: colorScheme
-                                            )
-                                        }
-                                    }
-                                }
-                                .padding(.horizontal, 20)
-                                .padding(.top, 10)
-                                .padding(.bottom, 20)
-                            }
-                            .id(searchType) // Give each tab its own scroll identity
-                            .scrollIndicators(scrollIndicators ? .automatic : .never)
+    private func header(_ group: BrewGroup) -> some View {
+        let isCollapsed = collapsed.wrappedValue.contains(group.id)
+        return HStack(spacing: 8) {
+            Button {
+                if isCollapsed {
+                    collapsed.wrappedValue.remove(group.id)
+                } else {
+                    collapsed.wrappedValue.insert(group.id)
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: isCollapsed ? "chevron.forward" : "chevron.down")
+                        .frame(width: 12)
+                        .accessibilityHidden(true)
+                    Label(group.title, systemImage: group.id.icon)
+                    Text(group.packages.count, format: .number)
+                        .monospacedDigit()
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.borderless)
+            .accessibilityAddTraits(.isHeader)
+            .accessibilityValue(isCollapsed ? Text("Collapsed") : Text("Expanded"))
+            Spacer(minLength: 0)
+            if searchType == .installed {
+                let sort = Binding(
+                    get: { sortOptions[group.id] ?? .name },
+                    set: { sortOptions[group.id] = $0 }
+                )
+                Menu {
+                    Picker("Sorting", selection: sort) {
+                        ForEach(BrewPackageSortOption.allCases, id: \.self) { option in
+                            Label(LocalizedStringKey(option.rawValue), systemImage: option.systemImage).tag(option)
                         }
                     }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-            .onAppear {
-            Task {
-                // Start loading installed packages immediately
-                let loadInstalledTask = Task {
-                    if !brewManager.hasLoadedInstalledPackages {
-                        await brewManager.loadInstalledPackages()
-                    }
+                    .pickerStyle(.inline)
+                } label: {
+                    Label(LocalizedStringKey(sort.wrappedValue.rawValue), systemImage: sort.wrappedValue.systemImage)
                 }
-
-                // Debounce JWS loading by 0.5s to let installed scan run uncontested first
-                let loadAvailableTask = Task {
-                    try? await Task.sleep(nanoseconds: 500_000_000)  // 0.5 second delay
-                    if !brewManager.hasLoadedAvailablePackages {
-                        await brewManager.loadAvailablePackages(appState: appState, forceRefresh: false)
-                    }
-                }
-
-                // Wait for both to complete
-                _ = await loadInstalledTask.value
-                _ = await loadAvailableTask.value
-
-                // Re-enrich installed packages now that JWS data is available
-                // This is very fast (~10-50ms) - re-runs updateInstalledCategories() with new JWS data
-                await MainActor.run {
-                    brewManager.updateInstalledCategories()
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .help("Sorting")
+                if group.id == .outdated && group.packages.count > 1 {
+                    Button("Update All") { updateAllOutdated(packages: group.packages) }
+                        .buttonStyle(.bordered)
+                        .disabled(isLoading || isUpdatingAll || !updatingPackages.isEmpty)
                 }
             }
         }
+        .textCase(nil)
+    }
+
+    private func package(for id: BrewSelection?, in groups: [BrewGroup]) -> HomebrewSearchResult? {
+        guard let id, !collapsed.wrappedValue.contains(id.section) else { return nil }
+        return groups.first { $0.id == id.section }?.packages.first { $0.listKey == id.package }
+    }
+
+    private func inspect(_ id: BrewSelection, package: HomebrewSearchResult) {
+        selection = id
+        inspectedPackage = package
+        inspectorVisible = true
+    }
+
+    private func packageList(_ groups: [BrewGroup], selected: HomebrewSearchResult?) -> some View {
+        List(selection: Binding(
+            get: { selected == nil ? nil : selection },
+            set: { if selection != $0 { selection = $0 } }
+        )) {
+            ForEach(groups) { group in
+                Section {
+                    if !collapsed.wrappedValue.contains(group.id) {
+                        ForEach(group.packages, id: \.listKey) { package in
+                            let row = BrewSelection(section: group.id, package: package.listKey)
+                            SearchResultRowView(
+                                result: package,
+                                isSelected: selection == row,
+                                onInfoTapped: { inspect(row, package: package) },
+                                updatingPackages: updatingPackages
+                            )
+                            .tag(row)
+                        }
+                    }
+                } header: {
+                    header(group)
+                }
+            }
+        }
+        .listStyle(.inset)
+        .scrollIndicators(scrollIndicators ? .automatic : .never)
+        .focused($listFocused)
+        .onPackageReturn {
+            guard listFocused, let selection, let selected else { return false }
+            inspect(selection, package: selected)
+            return true
+        }
+        .onExitCommand {
+            if inspectorVisible { inspectorVisible = false } else { selection = nil }
+        }
+        .contextMenu(forSelectionType: BrewSelection.self) { rows in
+            if let id = rows.first, let result = package(for: id, in: groups) {
+                Button("See details") { inspect(id, package: result) }
+            }
+        } primaryAction: { rows in
+            if let id = rows.first, let result = package(for: id, in: groups) {
+                inspect(id, package: result)
+            }
+        }
+        .id(searchType)
+    }
+
+    private var emptyResults: some View {
+        VStack(spacing: 12) {
+            if isLoading {
+                ProgressView("Loading packages...")
+            } else if !term.isEmpty {
+                Text("No results found").foregroundStyle(.secondary)
+                Button("Clear Search") { searchText.wrappedValue = "" }
+            } else if searchType == .installed && showOnlyInstalledOnRequest && !brewManager.installedFormulae.isEmpty {
+                Text("No items match the current filters").foregroundStyle(.secondary)
+                Button("Show all formulae") { showOnlyInstalledOnRequest = false }
+            } else {
+                Text("No packages found").foregroundStyle(.secondary)
+                if searchType == .installed {
+                    Button("Browse available packages") { searchType = .available }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     var body: some View {
+        let query = catalogQuery
+        let groups = groups
+        let selected = package(for: selection, in: groups)
+        let issue = searchType == .available ? brewManager.availableCatalogIssue : nil
         VStack(alignment: .leading, spacing: 0) {
-            searchBar
-            resultsCountBar
-            listContent
+            searchBar(groups: groups)
+            if let issue {
+                HStack {
+                    Label(issue, systemImage: "exclamationmark.triangle")
+                    Button("Retry") {
+                        Task { await brewManager.loadAvailablePackages(appState: appState) }
+                    }
+                    .disabled(brewManager.isLoadingAvailablePackages)
+                }
+                .padding(.horizontal, 20)
+                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity, maxHeight: groups.isEmpty ? .infinity : nil)
+            }
+            if !groups.isEmpty || (searchType == .installed && showOnlyInstalledOnRequest && !term.isEmpty) {
+                resultSummary(groups)
+            }
+            if !groups.isEmpty {
+                packageList(groups, selected: selected)
+            } else if issue == nil {
+                emptyResults
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .task(id: SelectionState(selection: selection, package: selected?.id)) {
+            // Wait for the native list to reconcile its rows before clearing a stale selection.
+            guard !Task.isCancelled else { return }
+            if selected == nil {
+                if selection != nil { selection = nil }
+                if inspectorVisible { inspectorVisible = false }
+            }
+            if inspectorVisible || selected == nil, inspectedPackage?.id != selected?.id {
+                inspectedPackage = selected
+            }
+        }
+        .task(id: query) {
+            guard let query else {
+                matches = nil
+                return
+            }
+            let catalog = brewManager.availableByCategory
+            async let formulae = Self.filter(catalog[.formulae] ?? [], text: query.text)
+            async let casks = Self.filter(catalog[.casks] ?? [], text: query.text)
+            let rows = await (formulae, casks)
+            guard !Task.isCancelled, query == catalogQuery else { return }
+            matches = (query, rows.0, rows.1)
+        }
+        .task {
+            async let installed: Void = loadInstalledIfNeeded()
+            if !brewManager.hasLoadedAvailablePackages {
+                do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+                await brewManager.loadAvailablePackages(appState: appState)
+            }
+            await installed
+            if !Task.isCancelled { brewManager.updateInstalledCategories() }
+        }
+    }
+
+    private func loadInstalledIfNeeded() async {
+        if !brewManager.hasLoadedInstalledPackages {
+            await brewManager.loadInstalledPackages()
         }
     }
 }
@@ -421,13 +590,12 @@ struct SearchInstallSection: View {
 
 struct SearchResultRowView: View {
     let result: HomebrewSearchResult
-    let isCask: Bool
+    let isSelected: Bool
+    private var isCask: Bool { result.isCask }
     let onInfoTapped: () -> Void
-    let updatingPackages: Set<String>
+    let updatingPackages: Set<HomebrewPackageID>
     @EnvironmentObject var brewManager: HomebrewManager
-    @Environment(\.colorScheme) var colorScheme
     @AppStorage("settings.general.confirmAlert") private var confirmAlert: Bool = false
-    @State private var isHovered: Bool = false
     @State private var isInstalling: Bool = false
     @State private var isUninstalling: Bool = false
     @State private var showInstallAlert: Bool = false
@@ -435,47 +603,21 @@ struct SearchResultRowView: View {
     @State private var showUninstallAlert: Bool = false
     @State private var localPinState: Bool?  // Local state for immediate UI update
 
-    private var isAlreadyInstalled: Bool {
-        // Extract short name from full name (e.g., "mhaeuser/mhaeuser/battery-toolkit" -> "battery-toolkit")
-        let shortName = result.name.components(separatedBy: "/").last ?? result.name
-
-        if isCask {
-            return brewManager.installedCasks.contains { installedPackage in
-                installedPackage.name == result.name || installedPackage.name == shortName
-            }
-        } else {
-            return brewManager.installedFormulae.contains { installedPackage in
-                installedPackage.name == result.name || installedPackage.name == shortName
-            }
-        }
-    }
+    private var installation: BrewInstallation { result.installation(in: brewManager) }
+    private var installedPackage: InstalledPackage? { installation.package }
+    private var isAlreadyInstalled: Bool { installedPackage != nil }
 
     private var isOutdated: Bool {
-        guard isAlreadyInstalled else { return false }
-
-        let shortName = result.name.components(separatedBy: "/").last ?? result.name
-
-        // Check if package is in the outdated set from brew outdated
-        return brewManager.outdatedPackagesMap.keys.contains(result.name) ||
-               brewManager.outdatedPackagesMap.keys.contains(shortName)
+        isAlreadyInstalled && brewManager.outdatedPackagesMap[result.packageID] != nil
     }
 
     private var isPinned: Bool {
-        guard !isCask && isAlreadyInstalled else { return false }
-
-        // Use local state if available (for immediate UI update)
-        if let localState = localPinState {
-            return localState
-        }
-
-        let shortName = result.name.components(separatedBy: "/").last ?? result.name
-
-        // Check if package is pinned in installed formulae
-        return brewManager.installedFormulae.first(where: { $0.name == result.name || $0.name == shortName })?.isPinned ?? false
+        guard !isCask, let installedPackage else { return false }
+        return localPinState ?? installedPackage.isPinned
     }
 
     private var appIcon: NSImage? {
-        guard isCask else { return nil }
+        guard isCask && isAlreadyInstalled else { return nil }
 
         let shortName = result.name.components(separatedBy: "/").last ?? result.name
 
@@ -522,94 +664,73 @@ struct SearchResultRowView: View {
         return result.displayName ?? result.name
     }
 
-    private func getPackageSize() -> String? {
-        let shortName = result.name.components(separatedBy: "/").last ?? result.name
-
-        if isCask {
-            return brewManager.installedCasks.first(where: { $0.name == result.name || $0.name == shortName })?.size
-        } else {
-            return brewManager.installedFormulae.first(where: { $0.name == result.name || $0.name == shortName })?.size
+    private var version: String? {
+        if isAlreadyInstalled, let update = brewManager.outdatedPackagesMap[result.packageID] {
+            return "\(update.installed) → \(update.available)"
         }
+        return result.version.map { isCask ? $0.stripBrewRevisionSuffix() : $0 }
     }
 
-    private func calculateSize() async {
-        let shortName = result.name.components(separatedBy: "/").last ?? result.name
-
-        if isCask {
-            // Calculate cask size from AppState.sortedApps
-            let (sizeBytes, sizeFormatted) = await HomebrewController.shared.calculateCaskSize(name: result.name)
-
-            await MainActor.run {
-                if let index = brewManager.installedCasks.firstIndex(where: { $0.name == result.name || $0.name == shortName }) {
-                    brewManager.installedCasks[index].size = sizeFormatted
-                    brewManager.installedCasks[index].sizeBytes = sizeBytes
-                }
-            }
+    private func calculateSize(for item: InstalledPackage) async {
+        let receipt = BrewReceipt(item)
+        let measured: (Int64, String)
+        if item.isCask {
+            measured = await HomebrewController.shared.calculateCaskSize(name: item.name)
         } else {
-            // Calculate formula size from Cellar directory
-            guard let version = result.version else { return }
-            let (sizeBytes, sizeFormatted) = await HomebrewController.shared.calculateFormulaSize(name: result.name, version: version)
+            // The available catalog version may differ from the installed one.
+            guard let version = item.version else { return }
+            measured = await HomebrewController.shared.calculateFormulaSize(name: item.name, version: version)
+        }
 
-            await MainActor.run {
-                if let index = brewManager.installedFormulae.firstIndex(where: { $0.name == result.name || $0.name == shortName }) {
-                    brewManager.installedFormulae[index].size = sizeFormatted
-                    brewManager.installedFormulae[index].sizeBytes = sizeBytes
-                }
-            }
+        let rows = item.isCask ? brewManager.installedCasks : brewManager.installedFormulae
+        guard let index = receipt.index(in: rows) else { return }
+        var updated = rows[index]
+        updated.sizeBytes = measured.0
+        updated.size = measured.1
+        if item.isCask {
+            brewManager.installedCasks[index] = updated
+        } else {
+            brewManager.installedFormulae[index] = updated
         }
     }
 
     @ViewBuilder
     private var actionButtons: some View {
-        if isInstalling || updatingPackages.contains(result.name) {
+        if installation.hasConflict {
+            EmptyView()
+        } else if isInstalling || isUninstalling || updatingPackages.contains(result.packageID) {
             HStack(spacing: 6) {
-                ProgressView()
-                    .scaleEffect(0.8)
-                Text("Installing...")
-                    .font(.caption)
-                    .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
+                ProgressView().controlSize(.small)
+                if isUninstalling {
+                    Text("Uninstalling...")
+                } else if isAlreadyInstalled {
+                    Text("Updating...")
+                } else {
+                    Text("Installing...")
+                }
             }
-        } else if isUninstalling {
-            HStack(spacing: 6) {
-                ProgressView()
-                    .scaleEffect(0.8)
-                Text("Uninstalling...")
-                    .font(.caption)
-                    .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-            }
-        } else if isOutdated {
-            HStack(spacing: 8) {
-                Button(isPinned ? "Update (Pinned)" : "Update") {
+            .accessibilityElement(children: .combine)
+        } else if isAlreadyInstalled {
+            if isOutdated {
+                Button(isPinned ? LocalizedStringKey("Update (Pinned)") : "Update") {
                     if confirmAlert {
                         showUpdateAlert = true
                     } else {
                         performUpdate()
                     }
                 }
-                .buttonStyle(.plain)
-                .foregroundStyle(.orange)
-
-                Button("Uninstall") {
-                    if confirmAlert {
-                        showUninstallAlert = true
-                    } else {
-                        performUninstall()
-                    }
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(.red)
+                .buttonStyle(.bordered)
+                .accessibilityValue(Text(verbatim: displayedName))
             }
-            .frame(alignment: .trailing)
-        } else if isAlreadyInstalled {
-            Button("Uninstall") {
+            Button("Uninstall", role: .destructive) {
                 if confirmAlert {
                     showUninstallAlert = true
                 } else {
                     performUninstall()
                 }
             }
-            .buttonStyle(.plain)
-            .foregroundStyle(.red)
+            .buttonStyle(.bordered)
+            .accessibilityValue(Text(verbatim: displayedName))
         } else {
             Button("Install") {
                 if confirmAlert {
@@ -618,32 +739,29 @@ struct SearchResultRowView: View {
                     performInstall()
                 }
             }
-            .buttonStyle(.plain)
-            .foregroundStyle(ThemeColors.shared(for: colorScheme).accent)
+            .buttonStyle(.bordered)
+            .accessibilityValue(Text(verbatim: displayedName))
         }
     }
 
     @ViewBuilder
     private var secondaryActionButtons: some View {
-        // Tap indicator (custom taps only)
-        if let tap = result.tap, tap != "homebrew/core" && tap != "homebrew/cask" {
-            Image(systemName: "spigot")
-                .font(.system(size: 14))
-                .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                .help("Installed from tap: \(tap)")
-        }
-
         // Pin button (formulae only, and only if installed)
         if !isCask && isAlreadyInstalled {
             Button {
-                // Capture current state before toggling
+                guard let current = installedPackage else { return }
+                let receipt = BrewReceipt(current)
                 let currentlyPinned = isPinned
 
                 // Toggle local state immediately for instant UI feedback
                 localPinState = !currentlyPinned
 
                 // Perform actual pin/unpin in background
-                Task {
+                Task { @MainActor in
+                    guard receipt.index(in: brewManager.installedFormulae) != nil else {
+                        localPinState = nil
+                        return
+                    }
                     do {
                         if currentlyPinned {
                             try await HomebrewController.shared.unpinPackage(name: result.name)
@@ -651,197 +769,137 @@ struct SearchResultRowView: View {
                             try await HomebrewController.shared.pinPackage(name: result.name)
                         }
 
-                        // Update the installed formula's isPinned status
-                        await MainActor.run {
-                            let shortName = result.name.components(separatedBy: "/").last ?? result.name
-                            if let index = brewManager.installedFormulae.firstIndex(where: {
-                                $0.name == result.name || $0.name == shortName
-                            }) {
-                                var updatedFormula = brewManager.installedFormulae[index]
-                                updatedFormula.isPinned = !currentlyPinned
-                                brewManager.installedFormulae[index] = updatedFormula
-                            }
+                        if let index = receipt.index(in: brewManager.installedFormulae) {
+                            brewManager.installedFormulae[index].isPinned = !currentlyPinned
                         }
+                        localPinState = nil
                     } catch {
                         printOS("Failed to toggle pin: \(error)")
                         // Revert local state on error
-                        localPinState = currentlyPinned
+                        localPinState = nil
                     }
                 }
             } label: {
-                Image(systemName: isPinned ? "pin.fill" : "pin")
-                    .font(.system(size: 14))
-                    .foregroundStyle(isPinned ? .orange : ThemeColors.shared(for: colorScheme).secondaryText)
+                Label(isPinned ? LocalizedStringKey("Unpin version") : "Pin version",
+                      systemImage: isPinned ? "pin.fill" : "pin")
+                    .labelStyle(.iconOnly)
             }
-            .buttonStyle(.plain)
-            .help(isPinned ? "Unpin version" : "Pin version")
+            .buttonStyle(.borderless)
+            .accessibilityValue(Text(verbatim: displayedName))
+            .help(isPinned ? LocalizedStringKey("Unpin version") : "Pin version")
         }
 
-        // Info button (hide for tap packages - no API available)
-        if result.tap == nil || result.tap == "homebrew/core" || result.tap == "homebrew/cask" {
-            Button {
-                onInfoTapped()
-            } label: {
-                Image(systemName: "info.circle")
-                    .font(.system(size: 16))
-                    .foregroundStyle(ThemeColors.shared(for: colorScheme).accent)
-            }
-            .buttonStyle(.plain)
+        // Third-party taps have local details only. The drawer checks the source before fetching.
+        Button(action: onInfoTapped) {
+            Label("See details", systemImage: "info.circle").labelStyle(.iconOnly)
         }
+        .buttonStyle(.borderless)
+        .accessibilityValue(Text(verbatim: displayedName))
+        .help("See details")
+    }
+
+    private var packageSummary: some View {
+        let name = displayedName
+        return VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 6) {
+                Text(verbatim: name)
+                    .font(.headline)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help(name)
+                if let tap = result.tap, tap != "homebrew/core", tap != "homebrew/cask" {
+                    Image(systemName: "spigot")
+                        .accessibilityLabel("Installed from tap: \(tap)")
+                        .help("Installed from tap: \(tap)")
+                }
+            }
+            HStack(spacing: 8) {
+                if let version, !version.isEmpty {
+                    Text(verbatim: version)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(version)
+                }
+                if let installedPackage {
+                    if let size = installedPackage.size {
+                        Text(verbatim: size).fixedSize()
+                    } else {
+                        Text("Calculating...")
+                    }
+                }
+            }
+            .font(.callout)
+            .foregroundStyle(isSelected ? Color.primary : ThemeColors.metadataLabel)
+            if installation.hasConflict {
+                BrewSourceNotice().font(.callout)
+            }
+            if let description = result.description, !description.isEmpty {
+                Text(verbatim: description)
+                    .font(.callout)
+                    .foregroundStyle(isSelected ? Color.primary : ThemeColors.metadataLabel)
+                    .lineLimit(2)
+                    .help(description)
+            }
+        }
+        .accessibilityElement(children: .combine)
     }
 
     var body: some View {
-        HStack(alignment: .center, spacing: 12) {
-            // Package icon
-            if let icon = appIcon {
-                // Show actual app icon for casks
-                Image(nsImage: icon)
-                    .resizable()
-                    .aspectRatio(contentMode: .fit)
-                    .frame(width: 40, height: 40)
-            } else {
-                // Fallback to SF Symbol
-                ZStack {
-                    Circle()
-                        .fill((isCask ? Color.purple : Color.green).opacity(0.2))
-                        .frame(width: 40, height: 40)
-
-                    Image(systemName: isCask ? "macwindow" : "terminal")
-                        .font(.system(size: 18, weight: .medium))
-                        .foregroundStyle(isCask ? .purple : .green)
-                }
-            }
-
-            // Package name and description
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 4) {
-                    Text(displayedName)
-                        .font(.headline)
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-
-                    // Show version if available
-                    if let version = result.version {
-                        if isAlreadyInstalled {
-                            // Installed package - check if outdated and show update arrow
-                            if let versions = brewManager.getOutdatedVersions(for: result.name) {
-                                // Match Updater view color scheme: orange (outdated) → green (new)
-                                (Text(verbatim: "(")
-                                    .foregroundColor(ThemeColors.shared(for: colorScheme).secondaryText) +
-                                Text(verbatim: versions.installed)
-                                    .foregroundColor(.orange) +
-                                Text(verbatim: " → ")
-                                    .foregroundColor(ThemeColors.shared(for: colorScheme).secondaryText) +
-                                Text(verbatim: versions.available)
-                                    .foregroundColor(.green) +
-                                Text(verbatim: ")")
-                                    .foregroundColor(ThemeColors.shared(for: colorScheme).secondaryText))
-                                    .font(.footnote)
-                            } else {
-                                Text(verbatim: "(\(version.stripBrewRevisionSuffix()))")
-                                    .font(.footnote)
-                                    .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                            }
-                        } else {
-                            // Not installed - show available version
-                            Text(verbatim: "(\(version.stripBrewRevisionSuffix()))")
-                                .font(.footnote)
-                                .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText.opacity(0.8))
-                        }
-                    }
-                }
-
-                if let description = result.description {
-                    Text(description)
-                        .font(.caption)
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                        .lineLimit(2)
-                }
-            }
-
-            Spacer()
-
-            // Package size (for installed packages)
-            if isAlreadyInstalled {
-                if let size = getPackageSize() {
-                    Text(size)
-                        .font(.caption)
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
+        HStack(spacing: 10) {
+            Group {
+                if let icon = appIcon {
+                    Image(nsImage: icon).resizable().scaledToFit()
                 } else {
-                    Text("Calculating...")
-                        .font(.caption)
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                        .task(id: result.name) {
-                            await calculateSize()
-                        }
+                    Image(systemName: isCask ? "macwindow" : "terminal")
+                        .font(.title2)
+                        .foregroundStyle(.secondary)
                 }
             }
+            .frame(width: 32, height: 32)
+            .accessibilityHidden(true)
 
-            // Install/Uninstall/Update action buttons
-            actionButtons
+            packageSummary
+                .frame(minWidth: 128, maxWidth: .infinity, alignment: .leading)
 
-            // Tap indicator, Pin and Info buttons
-            secondaryActionButtons
-
-
-
-        }
-        .padding()
-        .background(
-            RoundedRectangle(cornerRadius: 8)
-                .fill(isHovered ?
-                    ThemeColors.shared(for: colorScheme).secondaryBG.opacity(0.8) :
-                    ThemeColors.shared(for: colorScheme).secondaryBG
-                )
-        )
-        .onHover { hovering in
-            withAnimation(.easeInOut(duration: 0.2)) {
-                isHovered = hovering
-            }
-        }
-        .onAppear {
-            // Fallback: If package is installed but has 0 size, calculate directly from disk
-            // Note: Casks are handled by .task modifier via calculateSize() → calculateCaskSize()
-            // which correctly gets the app bundle size from AppInfo
-            guard isAlreadyInstalled else { return }
-
-            let shortName = result.name.components(separatedBy: "/").last ?? result.name
-            let sizeBytes: Int64?
-
-            if isCask {
-                sizeBytes = brewManager.installedCasks.first(where: { $0.name == result.name || $0.name == shortName })?.sizeBytes
-            } else {
-                sizeBytes = brewManager.installedFormulae.first(where: { $0.name == result.name || $0.name == shortName })?.sizeBytes
-            }
-
-            // If size is nil or 0, calculate it directly from disk
-            if sizeBytes == nil || sizeBytes == 0 {
-                Task {
-                    // For both casks and formulae, use the existing calculation logic
-                    // Casks: calculateSize() → HomebrewController.calculateCaskSize() uses AppInfo
-                    // Formulae: calculateSize() → HomebrewController.calculateFormulaSize() uses Cellar
-                    await calculateSize()
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    actionButtons
+                    secondaryActionButtons
+                }
+                .fixedSize()
+                VStack(alignment: .trailing, spacing: 6) {
+                    HStack(spacing: 8) { actionButtons }
+                    HStack(spacing: 8) { secondaryActionButtons }
                 }
             }
         }
+        .padding(.vertical, 5)
+        .contentShape(Rectangle())
+        .task(id: installedPackage.map(BrewReceipt.init)) {
+            guard let item = installedPackage, item.size == nil || (item.sizeBytes ?? 0) == 0 else { return }
+            await calculateSize(for: item)
+        }
+        .onChange(of: installedPackage?.isPinned) { _ in localPinState = nil }
         .alert("Install \(result.name)?", isPresented: $showInstallAlert) {
             Button("Cancel", role: .cancel) { }
             Button("Install") {
-                Task {
-                    await MainActor.run { isInstalling = true }
-                    defer { Task { @MainActor in isInstalling = false } }
+                Task { @MainActor in
+                    guard installation.canInstall else { return }
+                    isInstalling = true
+                    defer { isInstalling = false }
 
                     do {
                         try await HomebrewController.shared.installPackage(name: result.name, cask: isCask)
 
                         // Targeted refresh - only update this newly installed package (much faster than full scan)
-                        await brewManager.refreshSpecificPackages([result.name])
+                        await brewManager.refreshSpecificPackages([result.packageID])
 
                         // Refresh AppState.sortedApps to include newly installed GUI app (casks only)
                         if isCask {
                             await loadAndAddCaskApp(caskName: result.name)
                         }
                     } catch let error as HomebrewError {
-                        handleBrewInstallError(error, packageName: result.name, isCask: isCask, brewManager: brewManager)
+                        handleBrewInstallError(error, package: result, brewManager: brewManager)
                     } catch {
                         printOS("Error installing package \(result.name): \(error)")
                     }
@@ -853,23 +911,19 @@ struct SearchResultRowView: View {
         .alert("Update \(result.displayName ?? result.name)?", isPresented: $showUpdateAlert) {
             Button("Cancel", role: .cancel) { }
             Button("Update") {
-                Task {
-                    await MainActor.run { isInstalling = true }
-                    defer { Task { @MainActor in isInstalling = false } }
+                Task { @MainActor in
+                    guard installedPackage != nil else { return }
+                    isInstalling = true
+                    defer { isInstalling = false }
 
                     do {
-                        try await HomebrewController.shared.upgradePackage(name: result.name)
+                        try await HomebrewController.shared.upgradePackage(name: result.name, cask: isCask)
 
                         // Targeted refresh - only update this specific package (much faster than full scan)
-                        await brewManager.refreshSpecificPackages([result.name])
+                        await brewManager.refreshSpecificPackages([result.packageID])
 
                         // Refresh AppState.sortedApps to reflect updated version (casks only)
                         if isCask {
-                            // Flush bundle cache for the app before reloading (version changed)
-                            if let matchingApp = findAppByCask(result.name) {
-                                flushBundleCaches(for: [matchingApp])
-                            }
-
                             await loadAndUpdateCaskApp(caskName: result.name)
                         }
                     } catch {
@@ -882,54 +936,7 @@ struct SearchResultRowView: View {
         }
         .alert("Uninstall \(result.displayName ?? result.name)?", isPresented: $showUninstallAlert) {
             Button("Cancel", role: .cancel) { }
-            Button("Uninstall", role: .destructive) {
-                Task {
-                    await MainActor.run { isUninstalling = true }
-                    defer { Task { @MainActor in isUninstalling = false } }
-
-                    do {
-                        try await HomebrewUninstaller.shared.uninstallPackage(name: result.name, cask: isCask, zap: true)
-
-                        // Remove from installed lists instead of full refresh
-                        let shortName = result.name.components(separatedBy: "/").last ?? result.name
-                        if isCask {
-                            await MainActor.run {
-                                brewManager.installedCasks.removeAll { $0.name == result.name || $0.name == shortName }
-                            }
-
-                            // Refresh AppState.sortedApps to remove uninstalled app (casks only)
-                            let folderPaths = await MainActor.run { FolderSettingsManager.shared.folderPaths }
-
-                            // Optimized: Only flush bundle for the uninstalled app (if still exists)
-                            if let matchingApp = findAppByCask(result.name) {
-                                flushBundleCaches(for: [matchingApp])
-                            } else {
-                                flushBundleCaches(for: AppState.shared.sortedApps)  // Fallback
-                            }
-
-                            invalidateCaskLookupCache()
-                            await loadAppsAsync(folderPaths: folderPaths, useStreaming: false)
-                        } else {
-                            await MainActor.run {
-                                brewManager.installedFormulae.removeAll { $0.name == result.name || $0.name == shortName }
-                            }
-                        }
-                        await MainActor.run {
-                            brewManager.outdatedPackagesMap.removeValue(forKey: result.name)
-                            brewManager.outdatedPackagesMap.removeValue(forKey: shortName)
-                        }
-
-                        // Refresh categorized view to update UI (for both casks and formulae)
-                        await MainActor.run {
-                            brewManager.updateInstalledCategories()
-                        }
-                    } catch let error as HomebrewError {
-                        handleBrewUninstallError(error, packageName: result.name, brewManager: brewManager)
-                    } catch {
-                        printOS("Error uninstalling package \(result.name): \(error)")
-                    }
-                }
-            }
+            Button("Uninstall", role: .destructive) { performUninstall() }
         } message: {
             Text("This will completely uninstall \(result.displayName ?? result.name) and remove all associated files. This action cannot be undone.")
         }
@@ -938,15 +945,16 @@ struct SearchResultRowView: View {
     // MARK: - Helper Functions
 
     private func performInstall() {
-        Task {
-            await MainActor.run { isInstalling = true }
-            defer { Task { @MainActor in isInstalling = false } }
+        Task { @MainActor in
+            guard installation.canInstall else { return }
+            isInstalling = true
+            defer { isInstalling = false }
 
             do {
                 try await HomebrewController.shared.installPackage(name: result.name, cask: isCask)
 
                 // Targeted refresh - only update this newly installed package (much faster than full scan)
-                await brewManager.refreshSpecificPackages([result.name])
+                await brewManager.refreshSpecificPackages([result.packageID])
 
                 // Refresh AppState.sortedApps to include newly installed GUI app (casks only)
                 if isCask {
@@ -959,9 +967,10 @@ struct SearchResultRowView: View {
     }
 
     private func performUpdate() {
-        Task {
-            await MainActor.run { isInstalling = true }
-            defer { Task { @MainActor in isInstalling = false } }
+        Task { @MainActor in
+            guard installedPackage != nil else { return }
+            isInstalling = true
+            defer { isInstalling = false }
 
             do {
                 // Check if formula is pinned before updating
@@ -972,34 +981,30 @@ struct SearchResultRowView: View {
                     try await HomebrewController.shared.unpinPackage(name: result.name)
                 }
 
+                guard installedPackage != nil else { return }
                 // Perform the update
                 var updateSucceeded = false
                 do {
-                    try await HomebrewController.shared.upgradePackage(name: result.name)
+                    try await HomebrewController.shared.upgradePackage(name: result.name, cask: isCask)
                     updateSucceeded = true
                 } catch {
                     // Re-pin if update failed and package was originally pinned
-                    if wasPinned {
+                    if wasPinned && installedPackage != nil {
                         try? await HomebrewController.shared.pinPackage(name: result.name)
                     }
                     throw error  // Re-throw to be caught by outer catch
                 }
 
                 // Re-pin at new version if update succeeded and was originally pinned
-                if wasPinned && updateSucceeded {
+                if wasPinned && updateSucceeded && installedPackage != nil {
                     try await HomebrewController.shared.pinPackage(name: result.name)
                 }
 
                 // Targeted refresh - only update this specific package (much faster than full scan)
-                await brewManager.refreshSpecificPackages([result.name])
+                await brewManager.refreshSpecificPackages([result.packageID])
 
                 // Refresh AppState.sortedApps to reflect updated version (casks only)
                 if isCask {
-                    // Flush bundle cache for the app before reloading (version changed)
-                    if let matchingApp = findAppByCask(result.name) {
-                        flushBundleCaches(for: [matchingApp])
-                    }
-
                     await loadAndUpdateCaskApp(caskName: result.name)
                 }
             } catch {
@@ -1009,49 +1014,28 @@ struct SearchResultRowView: View {
     }
 
     private func performUninstall() {
-        Task {
-            await MainActor.run { isUninstalling = true }
-            defer { Task { @MainActor in isUninstalling = false } }
+        Task { @MainActor in
+            guard let installed = installedPackage else { return }
+            let receipt = BrewReceipt(installed)
+            isUninstalling = true
+            defer { isUninstalling = false }
 
             do {
                 try await HomebrewUninstaller.shared.uninstallPackage(name: result.name, cask: isCask, zap: true)
 
-                // Remove from installed lists instead of full refresh
-                let shortName = result.name.components(separatedBy: "/").last ?? result.name
+                if installedPackage.map(BrewReceipt.init) == receipt {
+                    brewManager.removeInstalledPackage(result.packageID)
+                }
                 if isCask {
-                    await MainActor.run {
-                        brewManager.installedCasks.removeAll { $0.name == result.name || $0.name == shortName }
-                    }
-
                     // Refresh AppState.sortedApps to remove uninstalled app (casks only)
                     let folderPaths = await MainActor.run { FolderSettingsManager.shared.folderPaths }
-
-                    // Optimized: Only flush bundle for the uninstalled app (if still exists)
-                    if let matchingApp = findAppByCask(result.name) {
-                        flushBundleCaches(for: [matchingApp])
-                    } else {
-                        flushBundleCaches(for: AppState.shared.sortedApps)  // Fallback
-                    }
 
                     invalidateCaskLookupCache()
 
                     await loadAppsAsync(folderPaths: folderPaths, useStreaming: false)
-                } else {
-                    await MainActor.run {
-                        brewManager.installedFormulae.removeAll { $0.name == result.name || $0.name == shortName }
-                    }
-                }
-                await MainActor.run {
-                    brewManager.outdatedPackagesMap.removeValue(forKey: result.name)
-                    brewManager.outdatedPackagesMap.removeValue(forKey: shortName)
-                }
-
-                // Refresh categorized view to update UI (for both casks and formulae)
-                await MainActor.run {
-                    brewManager.updateInstalledCategories()
                 }
             } catch let error as HomebrewError {
-                handleBrewUninstallError(error, packageName: result.name, brewManager: brewManager)
+                handleBrewUninstallError(error, package: result, receipt: receipt, brewManager: brewManager)
             } catch {
                 printOS("Error uninstalling package \(result.name): \(error)")
             }
@@ -1064,43 +1048,52 @@ struct SearchResultRowView: View {
 struct PackageDetailsDrawer: View {
     let package: HomebrewSearchResult
     let isCask: Bool
-    let onClose: () -> Void
 
     @EnvironmentObject var brewManager: HomebrewManager
     @Environment(\.colorScheme) var colorScheme
     @State private var analytics: HomebrewAnalytics?
-    @State private var isLoadingAnalytics: Bool = false
+    @State private var attempt = 0
+    @State private var loadFailed = false
     @State private var isLoadingFullPackageInfo: Bool = false
     @State private var isInstalling: Bool = false
     @State private var showInstallAlert: Bool = false
     @State private var packageDetails: PackageDetailsType?  // Type-safe package details
 
-    private var isAlreadyInstalled: Bool {
-        let shortName = package.name.components(separatedBy: "/").last ?? package.name
-        if isCask {
-            return brewManager.installedCasks.contains { $0.name == package.name || $0.name == shortName }
-        } else {
-            return brewManager.installedFormulae.contains { $0.name == package.name || $0.name == shortName }
-        }
-    }
+    private var installation: BrewInstallation { package.installation(in: brewManager) }
+    private var isAlreadyInstalled: Bool { installation.package != nil }
 
-    // Check if package data is incomplete (from installed package conversion)
-    private var needsFullData: Bool {
-        return package.license == nil && package.dependencies == nil && package.caveats == nil
+    private var isOfficial: Bool {
+        BrewInstallation.source(name: package.name, isCask: isCask, tap: package.tap)
+            == (isCask ? "homebrew/cask" : "homebrew/core")
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            // Content - Show loading OR details
-            if isLoadingAnalytics || isLoadingFullPackageInfo {
-                VStack(spacing: 12) {
-                    ProgressView()
-                        .scaleEffect(1.2)
-                    Text("Loading package details...")
-                        .font(.caption)
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
+            if !isOfficial || installation.hasConflict || loadFailed {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        PackageHeading(
+                            name: package.name,
+                            displayName: package.caskName?.joined(separator: ", ") ?? package.displayName,
+                            version: package.version,
+                            autoUpdates: package.autoUpdates == true
+                        )
+                        if let tap = package.tap { Text(verbatim: tap).foregroundStyle(ThemeColors.metadataLabel) }
+                        if let description = package.description { Text(verbatim: description) }
+                        if installation.hasConflict {
+                            BrewSourceNotice()
+                        } else if loadFailed {
+                            Label("Couldn’t load package details.", systemImage: "exclamationmark.triangle")
+                            Button("Retry") { attempt += 1 }
+                        }
+                    }
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding()
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if isLoadingFullPackageInfo || packageDetails == nil {
+                ProgressView("Loading package details...")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let packageDetails = packageDetails {
                 // Render type-safe package details
                 switch packageDetails {
@@ -1128,61 +1121,22 @@ struct PackageDetailsDrawer: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .onAppear {
-            loadFullPackageInfoIfNeeded()
-            loadAnalytics()
-            loadInstalledPackagesIfNeeded()
-        }
-    }
-
-    private func loadFullPackageInfoIfNeeded() {
-        Task {
+        .task(id: installation.hasConflict ? nil : attempt) {
+            guard isOfficial, !installation.hasConflict, let name = package.name.split(separator: "/").last else { return }
+            loadFailed = false
             isLoadingFullPackageInfo = true
-
+            defer { isLoadingFullPackageInfo = false }
             do {
-                // Extract short name for matching (e.g., "homebrew/core/node" -> "node")
-                let shortName = package.name.components(separatedBy: "/").last ?? package.name
-
-                // Fetch type-safe package details from Homebrew API
-                packageDetails = try await HomebrewController.shared.getPackageDetailsTyped(
-                    name: shortName,
-                    cask: isCask
+                try await Task.sleep(for: .milliseconds(150))
+                let (details, stats) = try await HomebrewController.shared.getPackageDetails(
+                    name: String(name), cask: isCask
                 )
+                try Task.checkCancellation()
+                analytics = stats
+                packageDetails = details
             } catch {
-                printOS("Failed to fetch package info for \(package.name): \(error)")
-            }
-
-            isLoadingFullPackageInfo = false
-        }
-    }
-
-    private func loadAnalytics() {
-        // Skip analytics for third-party tap packages (only available for homebrew/core and homebrew/cask)
-        // If tap is nil, assume it's from the default tap (homebrew/core for formulae, homebrew/cask for casks)
-        let tap = package.tap ?? (isCask ? "homebrew/cask" : "homebrew/core")
-        guard tap == "homebrew/core" || tap == "homebrew/cask" else {
-            return
-        }
-
-        Task {
-            isLoadingAnalytics = true
-            do {
-                analytics = try await HomebrewController.shared.getAnalytics(
-                    name: package.name,
-                    cask: isCask
-                )
-            } catch {
-                printOS("Failed to fetch analytics: \(error)")
-            }
-            isLoadingAnalytics = false
-        }
-    }
-
-    private func loadInstalledPackagesIfNeeded() {
-        // If installed packages haven't been loaded yet, load them for dependency checking
-        if brewManager.installedFormulae.isEmpty && brewManager.installedCasks.isEmpty {
-            Task {
-                await brewManager.loadInstalledPackages()
+                guard !Task.isCancelled else { return }
+                loadFailed = true
             }
         }
     }
@@ -1204,33 +1158,18 @@ struct FormulaDetailsView: View {
     @State private var fileCount: Int?
     @State private var totalSize: Int64?
 
+    private var installedFormula: InstalledPackage? {
+        guard isAlreadyInstalled else { return nil }
+        return BrewInstallation.resolve(name: formula.name, isCask: false, tap: formula.tap, in: brewManager).package
+    }
+
     var body: some View {
+        let installed = installedFormula
         ScrollView(.vertical, showsIndicators: scrollIndicators) {
             VStack(alignment: .leading, spacing: 16) {
-                    // Package name and version
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(formula.name)
-                            .font(.title2)
-                            .fontWeight(.bold)
-                            .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-
-                        if let version = formula.version {
-                            HStack(spacing: 4) {
-                                Text(verbatim: "v\(version)")
-                                    .font(.caption)
-                                    .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-
-                                // Show pinned icon if this formula is pinned
-                                if let installedFormula = brewManager.installedFormulae.first(where: {
-                                    $0.name == formula.name || $0.name == formula.name.components(separatedBy: "/").last
-                                }), installedFormula.isPinned {
-                                    Image(systemName: "pin.fill")
-                                        .font(.caption)
-                                        .foregroundStyle(.orange)
-                                }
-                            }
-                        }
-                    }
+                PackageHeading(
+                    name: formula.name, displayName: nil, version: formula.version, pinned: installed?.isPinned == true
+                )
 
                 // Deprecation/Disable warnings
                 if formula.isDeprecated || formula.isDisabled {
@@ -1240,8 +1179,7 @@ struct FormulaDetailsView: View {
                         deprecationDate: formula.deprecationDate,
                         isDisabled: formula.isDisabled,
                         disableReason: formula.disableReason,
-                        disableDate: formula.disableDate,
-                        colorScheme: colorScheme
+                        disableDate: formula.disableDate
                     )
                 }
 
@@ -1257,7 +1195,7 @@ struct FormulaDetailsView: View {
 
                 // Analytics
                 if let analytics = analytics {
-                    AnalyticsSection(analytics: analytics, isCask: false, colorScheme: colorScheme)
+                    AnalyticsSection(analytics: analytics)
                 }
 
                 Divider()
@@ -1293,9 +1231,16 @@ struct FormulaDetailsView: View {
             }
             .padding()
         }
-        .scrollIndicators(scrollIndicators ? .visible : .hidden)
-        .onAppear {
-            loadInstallationDetails()
+        .scrollIndicators(scrollIndicators ? .automatic : .never)
+        .task(id: installed.map(BrewReceipt.init)) {
+            fileCount = nil
+            totalSize = nil
+            guard let installed, let version = installed.version else { return }
+            let path = "\(HomebrewController.shared.brewPrefix)/Cellar/\(formula.name)/\(version)"
+            guard let stats = await Self.installationStats(at: path), !Task.isCancelled,
+                  installedFormula.map(BrewReceipt.init) == BrewReceipt(installed) else { return }
+            fileCount = stats.count
+            totalSize = stats.bytes
         }
 
         // Install button pinned to bottom
@@ -1305,46 +1250,21 @@ struct FormulaDetailsView: View {
             isInstalling: $isInstalling,
             isAlreadyInstalled: isAlreadyInstalled,
             showInstallAlert: $showInstallAlert,
-            brewManager: brewManager,
-            colorScheme: colorScheme
+            brewManager: brewManager
         )
-        .padding()
     }
 
-    private func loadInstallationDetails() {
-        // Only load if formula is installed
-        guard isAlreadyInstalled else { return }
-
-        Task {
-            let brewPrefix = HomebrewController.shared.brewPrefix
-
-            // Find the installed version from brewManager
-            if let installedFormula = brewManager.installedFormulae.first(where: {
-                $0.name == formula.name || $0.name == formula.name.components(separatedBy: "/").last
-            }), let version = installedFormula.version {
-                let cellarPath = "\(brewPrefix)/Cellar/\(formula.name)/\(version)"
-
-                // Calculate file count and total size
-                if let enumerator = FileManager.default.enumerator(atPath: cellarPath) {
-                    var count = 0
-                    var size: Int64 = 0
-
-                    while let _ = enumerator.nextObject() {
-                        count += 1
-                        // Get file attributes for size
-                        if let fileAttributes = enumerator.fileAttributes,
-                           let fileSize = fileAttributes[.size] as? Int64 {
-                            size += fileSize
-                        }
-                    }
-
-                    await MainActor.run {
-                        fileCount = count
-                        totalSize = size
-                    }
-                }
-            }
+    // Directory enumeration must not block keyboard navigation through the package list.
+    private nonisolated static func installationStats(at path: String) async -> (count: Int, bytes: Int64)? {
+        guard !Task.isCancelled, let entries = FileManager.default.enumerator(atPath: path) else { return nil }
+        var count = 0
+        var bytes: Int64 = 0
+        while entries.nextObject() != nil {
+            guard !Task.isCancelled else { return nil }
+            count += 1
+            if let size = entries.fileAttributes?[.size] as? Int64 { bytes += size }
         }
+        return (count, bytes)
     }
 }
 
@@ -1364,37 +1284,10 @@ struct CaskDetailsView: View {
     var body: some View {
         ScrollView(.vertical, showsIndicators: scrollIndicators) {
             VStack(alignment: .leading, spacing: 16) {
-                // Package name and version
-                VStack(alignment: .leading, spacing: 4) {
-                    // Cask display name
-                    if let caskNames = cask.caskName, !caskNames.isEmpty {
-                        Text(caskNames.joined(separator: ", "))
-                            .font(.title2)
-                            .fontWeight(.bold)
-                            .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-                    }
-
-                    // Cask token
-                    Text(cask.name)
-                        .font(cask.caskName != nil ? .callout : .title2)
-                        .fontWeight(cask.caskName != nil ? .medium : .bold)
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-
-                    // Version with auto-updates badge
-                    if let version = cask.version {
-                        HStack(spacing: 4) {
-                            Text(verbatim: "v\(version)")
-                                .font(.caption)
-                                .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-
-                            if let autoUpdates = cask.autoUpdates, autoUpdates {
-                                Text(verbatim: "(auto_updates)")
-                                    .font(.caption2)
-                                    .foregroundStyle(.green)
-                            }
-                        }
-                    }
-                }
+                PackageHeading(
+                    name: cask.name, displayName: cask.caskName?.joined(separator: ", "),
+                    version: cask.version, autoUpdates: cask.autoUpdates == true
+                )
 
                 // Deprecation/Disable warnings
                 if cask.isDeprecated || cask.isDisabled {
@@ -1404,8 +1297,7 @@ struct CaskDetailsView: View {
                         deprecationDate: cask.deprecationDate,
                         isDisabled: cask.isDisabled,
                         disableReason: cask.disableReason,
-                        disableDate: cask.disableDate,
-                        colorScheme: colorScheme
+                        disableDate: cask.disableDate
                     )
                 }
 
@@ -1428,7 +1320,7 @@ struct CaskDetailsView: View {
 
                 // Analytics
                 if let analytics = analytics {
-                    AnalyticsSection(analytics: analytics, isCask: true, colorScheme: colorScheme)
+                    AnalyticsSection(analytics: analytics)
                 }
 
                 Divider()
@@ -1453,7 +1345,7 @@ struct CaskDetailsView: View {
             }
             .padding()
         }
-        .scrollIndicators(scrollIndicators ? .visible : .hidden)
+        .scrollIndicators(scrollIndicators ? .automatic : .never)
 
         // Install button pinned to bottom
         InstallButtonSection(
@@ -1462,54 +1354,37 @@ struct CaskDetailsView: View {
             isInstalling: $isInstalling,
             isAlreadyInstalled: isAlreadyInstalled,
             showInstallAlert: $showInstallAlert,
-            brewManager: brewManager,
-            colorScheme: colorScheme
+            brewManager: brewManager
         )
-        .padding()
     }
 }
 
 // MARK: - Package Header Section
 
-struct PackageHeaderSection: View {
-    let package: HomebrewSearchResult
-    let isCask: Bool
-    let colorScheme: ColorScheme
+private struct PackageHeading: View {
+    let name: String
+    let displayName: String?
+    let version: String?
+    var pinned = false
+    var autoUpdates = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            // Package name
-            VStack(alignment: .leading, spacing: 4) {
-                // Cask name (if available and different from token)
-                if let caskNames = package.caskName, !caskNames.isEmpty {
-                    Text(caskNames.joined(separator: ", "))
-                        .font(.title2)
-                        .fontWeight(.bold)
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-                }
-
-                // Package token/name (use displayName if available and no caskName, otherwise show brew ID)
-                Text(package.caskName == nil ? (package.displayName ?? package.name) : package.name)
-                    .font(package.caskName != nil ? .callout : .title2)
-                    .fontWeight(package.caskName != nil ? .medium : .bold)
-                    .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
+        let title = displayName.flatMap { $0.isEmpty ? nil : $0 } ?? name
+        VStack(alignment: .leading, spacing: 4) {
+            Text(verbatim: title)
+                .font(.title2.weight(.semibold))
+                .accessibilityAddTraits(.isHeader)
+            if title != name {
+                Text(verbatim: name)
             }
-
-            // Version with auto-updates badge
-            if let version = package.version {
-                HStack(spacing: 4) {
-                    Text(verbatim: "v\(version)")
-                        .font(.caption)
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-
-                    if let autoUpdates = package.autoUpdates, autoUpdates {
-                        Text(verbatim: "(auto_updates)")
-                            .font(.caption2)
-                            .foregroundStyle(.green)
-                    }
-                }
+            if let version, !version.isEmpty {
+                Text("Version \(version)").foregroundStyle(ThemeColors.metadataLabel)
             }
+            if pinned { Label("Version pinned", systemImage: "pin.fill") }
+            if autoUpdates { Label("Auto Update", systemImage: "arrow.triangle.2.circlepath") }
         }
+        .textSelection(.enabled)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -1560,75 +1435,21 @@ struct DeprecationWarningBanner: View {
 
 // MARK: - Analytics Section
 
-struct AnalyticsSection: View {
+private struct AnalyticsSection: View {
     let analytics: HomebrewAnalytics
-    let isCask: Bool
-    let colorScheme: ColorScheme
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("📊 Popularity")
-                .font(.caption)
-                .fontWeight(.semibold)
-                .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-
-            HStack(spacing: 0) {
-                // 365 days
-                if let installs365d = analytics.install365d {
-                    VStack(spacing: 4) {
-                        Text(verbatim: "\(installs365d.formatted())")
-                            .font(.title3)
-                            .fontWeight(.bold)
-                            .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-                        Text("365 days")
-                            .font(.caption2)
-                            .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                    }
-                    .frame(maxWidth: .infinity)
-                }
-
-                if analytics.install365d != nil && analytics.install90d != nil {
-                    Divider()
-                        .frame(height: 40)
-                }
-
-                // 90 days
-                if let installs90d = analytics.install90d {
-                    VStack(spacing: 4) {
-                        Text(verbatim: "\(installs90d.formatted())")
-                            .font(.title3)
-                            .fontWeight(.bold)
-                            .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-                        Text("90 days")
-                            .font(.caption2)
-                            .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                    }
-                    .frame(maxWidth: .infinity)
-                }
-
-                if analytics.install90d != nil && analytics.install30d != nil {
-                    Divider()
-                        .frame(height: 40)
-                }
-
-                // 30 days
-                if let installs30d = analytics.install30d {
-                    VStack(spacing: 4) {
-                        Text(verbatim: "\(installs30d.formatted())")
-                            .font(.title3)
-                            .fontWeight(.bold)
-                            .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-                        Text("30 days")
-                            .font(.caption2)
-                            .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                    }
-                    .frame(maxWidth: .infinity)
-                }
+        if analytics.install365d != nil || analytics.install90d != nil || analytics.install30d != nil {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Install count")
+                    .font(.headline)
+                    .accessibilityAddTraits(.isHeader)
+                if let count = analytics.install365d { LabeledContent("365 days", value: count, format: .number) }
+                if let count = analytics.install90d { LabeledContent("90 days", value: count, format: .number) }
+                if let count = analytics.install30d { LabeledContent("30 days", value: count, format: .number) }
             }
+            .monospacedDigit()
         }
-        .padding()
-        .background(ThemeColors.shared(for: colorScheme).accent.opacity(0.1))
-        .cornerRadius(8)
     }
 }
 
@@ -1667,12 +1488,12 @@ struct DetailsSectionView: View {
 
             // License (only if present)
             if let license = package.license {
-                DetailRow(label: "License", value: license, colorScheme: colorScheme, isNA: false)
+                DetailRow(label: "License", value: license)
             }
 
             // Tap (only if present)
             if let tap = package.tap {
-                DetailRow(label: "Tap", value: tap, colorScheme: colorScheme, isNA: false)
+                DetailRow(label: "Package source", value: tap)
             }
 
             // Deprecated warning
@@ -1725,9 +1546,7 @@ struct DetailsSectionView: View {
             if !isCask, let isBottled = package.isBottled {
                 DetailRow(
                     label: "Installation",
-                    value: isBottled ? "Bottled (pre-built binary)" : "From source",
-                    colorScheme: colorScheme,
-                    isNA: false
+                    value: isBottled ? "Bottled (pre-built binary)" : "From source"
                 )
             }
 
@@ -1751,7 +1570,7 @@ struct DetailsSectionView: View {
 
             // Requirements (only if present)
             if !isCask, let requirements = package.requirements {
-                DetailRow(label: "Requirements", value: requirements, colorScheme: colorScheme, isNA: false)
+                DetailRow(label: "Requirements", value: requirements)
             }
 
             // Conflicts (only if present)
@@ -1788,9 +1607,7 @@ struct DetailsSectionView: View {
             if !isCask, let aliases = package.aliases, !aliases.isEmpty {
                 DetailRow(
                     label: "Aliases",
-                    value: aliases.joined(separator: ", "),
-                    colorScheme: colorScheme,
-                    isNA: false
+                    value: aliases.joined(separator: ", ")
                 )
             }
 
@@ -1798,9 +1615,7 @@ struct DetailsSectionView: View {
             if !isCask, let versionedFormulae = package.versionedFormulae, !versionedFormulae.isEmpty {
                 DetailRow(
                     label: "Other Versions",
-                    value: versionedFormulae.joined(separator: ", "),
-                    colorScheme: colorScheme,
-                    isNA: false
+                    value: versionedFormulae.joined(separator: ", ")
                 )
             }
 
@@ -1978,20 +1793,16 @@ struct CaveatsSection: View {
 // MARK: - Detail Row Helper
 
 struct DetailRow: View {
-    let label: String
+    let label: LocalizedStringKey
     let value: String
-    let colorScheme: ColorScheme
-    var isNA: Bool = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(label)
-                .font(.caption)
-                .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-            Text(value)
-                .font(.caption)
-                .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText.opacity(isNA ? 0.5 : 1.0))
+            Text(label).foregroundStyle(ThemeColors.metadataLabel)
+            Text(verbatim: value).textSelection(.enabled)
         }
+        .font(.callout)
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -2064,64 +1875,27 @@ struct DeprecationDisableWarning: View {
     let isDisabled: Bool
     let disableReason: String?
     let disableDate: String?
-    let colorScheme: ColorScheme
 
     var body: some View {
-        VStack(spacing: 8) {
+        VStack(alignment: .leading, spacing: 8) {
             if isDeprecated {
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                        Text("DEPRECATED")
-                            .fontWeight(.bold)
-                    }
-                    .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-
-                    if let reason = deprecationReason {
-                        Text("Reason: \(reason)")
-                            .font(.caption)
-                            .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-                    }
-
-                    if let date = deprecationDate {
-                        Text("Since: \(date)")
-                            .font(.caption)
-                            .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-                    }
-                }
-                .padding()
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.orange.opacity(0.8))
-                .cornerRadius(8)
+                Label("DEPRECATED", systemImage: "exclamationmark.triangle.fill")
+                    .font(.headline)
+                if let reason = deprecationReason { Text("Reason: \(reason)") }
+                if let date = deprecationDate { Text("Since: \(date)") }
             }
-
             if isDisabled {
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack {
-                        Image(systemName: "xmark.circle.fill")
-                        Text("DISABLED")
-                            .fontWeight(.bold)
-                    }
-                    .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-
-                    if let reason = disableReason {
-                        Text("Reason: \(reason)")
-                            .font(.caption)
-                            .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-                    }
-
-                    if let date = disableDate {
-                        Text("Since: \(date)")
-                            .font(.caption)
-                            .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-                    }
-                }
-                .padding()
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.red.opacity(0.8))
-                .cornerRadius(8)
+                Label("DISABLED", systemImage: "xmark.circle.fill")
+                    .font(.headline)
+                if let reason = disableReason { Text("Reason: \(reason)") }
+                if let date = disableDate { Text("Since: \(date)") }
             }
         }
+        .font(.callout)
+        .textSelection(.enabled)
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background((isDisabled ? Color.red : Color.orange).opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
     }
 }
 
@@ -2171,9 +1945,14 @@ struct ReplacementButton: View {
     let colorScheme: ColorScheme
     @State private var isInstalling = false
 
+    private var hasConflict: Bool {
+        BrewInstallation.resolve(name: name, isCask: isCask, in: brewManager).hasConflict
+    }
+
     var body: some View {
         Button {
-            Task {
+            Task { @MainActor in
+                guard !hasConflict else { return }
                 isInstalling = true
                 defer { isInstalling = false }
 
@@ -2181,7 +1960,7 @@ struct ReplacementButton: View {
                     try await HomebrewController.shared.installPackage(name: name, cask: isCask)
 
                     // Targeted refresh - only update this newly installed package (much faster than full scan)
-                    await brewManager.refreshSpecificPackages([name])
+                    await brewManager.refreshSpecificPackages([HomebrewPackageID(name: name, isCask: isCask)])
                 } catch {
                     printOS("Failed to install replacement \(name): \(error)")
                 }
@@ -2203,7 +1982,8 @@ struct ReplacementButton: View {
             .foregroundStyle(ThemeColors.shared(for: colorScheme).accent)
         }
         .buttonStyle(.plain)
-        .disabled(isInstalling)
+        .disabled(isInstalling || hasConflict)
+        if hasConflict { BrewSourceNotice() }
     }
 }
 
@@ -2346,12 +2126,12 @@ struct FormulaDetailsSectionView: View {
 
             // License
             if let license = formula.license {
-                DetailRow(label: "License", value: license, colorScheme: colorScheme, isNA: false)
+                DetailRow(label: "License", value: license)
             }
 
             // Tap
             if let tap = formula.tap {
-                DetailRow(label: "Tap", value: tap, colorScheme: colorScheme, isNA: false)
+                DetailRow(label: "Package source", value: tap)
             }
 
             // Installation type
@@ -2394,7 +2174,7 @@ struct FormulaDetailsSectionView: View {
 
             // Requirements
             if let requirements = formula.requirements {
-                DetailRow(label: "Requirements", value: requirements, colorScheme: colorScheme, isNA: false)
+                DetailRow(label: "Requirements", value: requirements)
             }
 
             // Conflicts
@@ -2430,9 +2210,7 @@ struct FormulaDetailsSectionView: View {
             if let aliases = formula.aliases, !aliases.isEmpty {
                 DetailRow(
                     label: "Aliases",
-                    value: aliases.joined(separator: ", "),
-                    colorScheme: colorScheme,
-                    isNA: false
+                    value: aliases.joined(separator: ", ")
                 )
             }
 
@@ -2440,9 +2218,7 @@ struct FormulaDetailsSectionView: View {
             if let versionedFormulae = formula.versionedFormulae, !versionedFormulae.isEmpty {
                 DetailRow(
                     label: "Other Versions",
-                    value: versionedFormulae.joined(separator: ", "),
-                    colorScheme: colorScheme,
-                    isNA: false
+                    value: versionedFormulae.joined(separator: ", ")
                 )
             }
 
@@ -2526,12 +2302,12 @@ struct CaskDetailsSectionView: View {
 
             // License
             if let license = cask.license {
-                DetailRow(label: "License", value: license, colorScheme: colorScheme, isNA: false)
+                DetailRow(label: "License", value: license)
             }
 
             // Tap
             if let tap = cask.tap {
-                DetailRow(label: "Tap", value: tap, colorScheme: colorScheme, isNA: false)
+                DetailRow(label: "Package source", value: tap)
             }
 
             // Conflicts
@@ -2632,48 +2408,35 @@ struct InstallButtonSection: View {
     let isAlreadyInstalled: Bool
     @Binding var showInstallAlert: Bool
     let brewManager: HomebrewManager
-    let colorScheme: ColorScheme
 
     var body: some View {
-        HStack {
-            Spacer()
-
+        Group {
             if isInstalling {
-                HStack(spacing: 8) {
-                    ProgressView()
-                        .scaleEffect(0.9)
-                    Text("Installing...")
-                        .font(.callout)
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                }
+                ProgressView("Installing...").controlSize(.small)
             } else if isAlreadyInstalled {
-                Text("Installed")
-                    .font(.callout)
-                    .fontWeight(.medium)
-                    .foregroundStyle(.green)
+                Label("Installed", systemImage: "checkmark.circle")
             } else {
-                Button("Install") {
-                    showInstallAlert = true
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(ThemeColors.shared(for: colorScheme).accent)
+                Button("Install") { showInstallAlert = true }
+                    .buttonStyle(.borderedProminent)
+                    .accessibilityValue(Text(verbatim: packageName))
             }
-
-            Spacer()
         }
-        .frame(height: 44)
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 12)
+        .background(.bar)
         .alert("Install \(packageName)?", isPresented: $showInstallAlert) {
             Button("Cancel", role: .cancel) { }
             Button("Install") {
-                Task {
-                    await MainActor.run { isInstalling = true }
-                    defer { Task { @MainActor in isInstalling = false } }
+                Task { @MainActor in
+                    guard BrewInstallation.resolve(name: packageName, isCask: isCask, in: brewManager).canInstall else { return }
+                    isInstalling = true
+                    defer { isInstalling = false }
 
                     do {
                         try await HomebrewController.shared.installPackage(name: packageName, cask: isCask)
 
                         // Targeted refresh - only update this newly installed package (much faster than full scan)
-                        await brewManager.refreshSpecificPackages([packageName])
+                        await brewManager.refreshSpecificPackages([HomebrewPackageID(name: packageName, isCask: isCask)])
 
                         // Refresh AppState.sortedApps to include newly installed GUI app (casks only)
                         if isCask {
@@ -2686,202 +2449,6 @@ struct InstallButtonSection: View {
             }
         } message: {
             Text("This will install \(packageName) using Homebrew. This may take several minutes.")
-        }
-    }
-}
-
-// Installed category view component (matches Updater view's CategorySection pattern)
-struct InstalledCategoryView: View {
-    let category: InstalledCategory
-    let packages: [HomebrewSearchResult]
-    let isLoading: Bool
-    let collapsed: Bool
-    let onToggle: () -> Void
-    let isFirst: Bool
-    let onPackageSelected: (HomebrewSearchResult, Bool) -> Void
-    let updatingPackages: Set<String>
-    let brewManager: HomebrewManager
-    let onUpdateAll: (() -> Void)?
-    let colorScheme: ColorScheme
-    @Binding var showOnlyInstalledOnRequest: Bool
-    @Binding var sortOption: BrewPackageSortOption
-
-    private var sortedPackages: [HomebrewSearchResult] {
-        switch sortOption {
-        case .name:
-            return packages.sorted { ($0.displayName ?? $0.name).sortKey < ($1.displayName ?? $1.name).sortKey }
-        case .size:
-            // Sort by size bytes (largest first)
-            // Get size from InstalledPackage
-            return packages.sorted { pkg1, pkg2 in
-                let size1 = brewManager.installedFormulae.first(where: { $0.name == pkg1.name })?.sizeBytes ??
-                           brewManager.installedCasks.first(where: { $0.name == pkg1.name })?.sizeBytes ?? 0
-                let size2 = brewManager.installedFormulae.first(where: { $0.name == pkg2.name })?.sizeBytes ??
-                           brewManager.installedCasks.first(where: { $0.name == pkg2.name })?.sizeBytes ?? 0
-                return size1 > size2
-            }
-        }
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            // Category header (collapsible)
-            Button(action: onToggle) {
-                HStack {
-                    Image(systemName: collapsed ? "chevron.right" : "chevron.down")
-                        .font(.caption)
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                        .frame(width: 10)
-                        .opacity(packages.isEmpty ? 0 : 1)
-
-                    Image(systemName: category.icon)
-                        .font(.headline)
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).accent)
-                        .frame(width: 20)
-
-                    Text(category.rawValue)
-                        .font(.headline)
-                        .fontWeight(.semibold)
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-
-                    // Show progress spinner while loading, otherwise show count
-                    if isLoading {
-                        ProgressView()
-                            .controlSize(.small)
-                    } else {
-                        Text(verbatim: "(\(packages.count))")
-                            .font(.caption)
-                            .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                    }
-
-                    // Show "installed on request" filter toggle only for Formulae category
-                    if category == .formulae {
-                        Button {
-                            showOnlyInstalledOnRequest.toggle()
-                        } label: {
-                            Image(systemName: showOnlyInstalledOnRequest ? "leaf.fill" : "leaf")
-//                                .font(.caption)
-                                .foregroundStyle(showOnlyInstalledOnRequest ? .green : ThemeColors.shared(for: colorScheme).secondaryText)
-                        }
-                        .buttonStyle(.plain)
-                        .contentShape(Rectangle())
-                        .help("Show only formulae installed on request (not as dependencies)")
-                    }
-
-                    Spacer()
-
-                    // Sort menu
-                    Menu {
-                        ForEach(BrewPackageSortOption.allCases, id: \.self) { option in
-                            Button {
-                                sortOption = option
-                            } label: {
-                                Label(option.rawValue, systemImage: option.systemImage)
-                            }
-                        }
-                    } label: {
-                        Label(sortOption.rawValue, systemImage: sortOption.systemImage)
-                            .font(.caption)
-                    }
-                    .labelStyle(.titleAndIcon)
-                    .buttonStyle(.plain)
-                    .help("Sort by \(sortOption.rawValue)")
-
-                    // Show "Update All" button if provided
-                    if let onUpdateAll = onUpdateAll {
-                        Button {
-                            onUpdateAll()
-                        } label: {
-                            Text("Update All")
-                                .font(.caption)
-                                .foregroundStyle(ThemeColors.shared(for: colorScheme).accent)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-            }
-            .buttonStyle(.plain)
-            .contentShape(Rectangle())
-            .padding(.top, isFirst ? 0 : 20)
-
-            // Packages in category (only if not collapsed)
-            if !collapsed {
-                LazyVStack(spacing: 8) {
-                    ForEach(sortedPackages) { result in
-                        SearchResultRowView(
-                            result: result,
-                            isCask: brewManager.installedCasks.contains(where: { $0.name == result.name }),
-                            onInfoTapped: {
-                                let isCask = brewManager.installedCasks.contains(where: { $0.name == result.name })
-                                onPackageSelected(result, isCask)
-                            },
-                            updatingPackages: updatingPackages
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-// Available category view component (matches Installed/Updater view pattern)
-struct AvailableCategoryView: View {
-    let category: AvailableCategory
-    let packages: [HomebrewSearchResult]
-    let collapsed: Bool
-    let onToggle: () -> Void
-    let isFirst: Bool
-    let onPackageSelected: (HomebrewSearchResult, Bool) -> Void
-    let updatingPackages: Set<String>
-    let brewManager: HomebrewManager
-    let colorScheme: ColorScheme
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            // Category header (collapsible)
-            Button(action: onToggle) {
-                HStack {
-                    Image(systemName: collapsed ? "chevron.right" : "chevron.down")
-                        .font(.caption)
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                        .frame(width: 10)
-
-                    Image(systemName: category.icon)
-                        .font(.headline)
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).accent)
-                        .frame(width: 20)
-
-                    Text(category.rawValue)
-                        .font(.headline)
-                        .fontWeight(.semibold)
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-
-                    Text(verbatim: "(\(packages.count))")
-                        .font(.caption)
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-
-                    Spacer()
-                }
-            }
-            .buttonStyle(.plain)
-            .contentShape(Rectangle())
-            .padding(.top, isFirst ? 0 : 20)
-
-            // Packages in category (only if not collapsed)
-            if !collapsed {
-                LazyVStack(spacing: 8) {
-                    ForEach(packages) { result in
-                        SearchResultRowView(
-                            result: result,
-                            isCask: category == .casks,
-                            onInfoTapped: {
-                                onPackageSelected(result, category == .casks)
-                            },
-                            updatingPackages: updatingPackages
-                        )
-                    }
-                }
-            }
         }
     }
 }
@@ -2924,9 +2491,6 @@ fileprivate func loadAndAddCaskApp(caskName: String) async {
     // Resolve symlink to get real path in /Applications
     let realPath = URL(fileURLWithPath: symlinkPath).resolvingSymlinksInPath()
 
-    // Flush bundle cache to avoid stale cached data (important for reinstalls)
-    flushBundleCache(for: realPath)
-
     // Load app info from real path
     guard let appInfo = AppInfoFetcher.getAppInfo(atPath: realPath) else {
         printOS("Failed to load app info for: \(realPath.path)")
@@ -2967,9 +2531,6 @@ fileprivate func loadAndUpdateCaskApp(caskName: String) async {
     // Resolve symlink to get real path in /Applications
     let realPath = URL(fileURLWithPath: symlinkPath).resolvingSymlinksInPath()
 
-    // Flush bundle cache to ensure we get updated version info
-    flushBundleCache(for: realPath)
-
     // Load app info from real path with updated version
     guard let newAppInfo = AppInfoFetcher.getAppInfo(atPath: realPath) else {
         printOS("Failed to load app info for: \(realPath.path)")
@@ -2991,7 +2552,9 @@ fileprivate func loadAndUpdateCaskApp(caskName: String) async {
 
 // MARK: - Error Handlers (Free Functions)
 
-private func handleBrewInstallError(_ error: HomebrewError, packageName: String, isCask: Bool, brewManager: HomebrewManager) {
+private func handleBrewInstallError(_ error: HomebrewError, package: HomebrewSearchResult, brewManager: HomebrewManager) {
+    let packageName = package.name
+    let isCask = package.isCask
     switch error {
     case .appAlreadyExists(_, let path):
         showCustomAlert(
@@ -2999,10 +2562,11 @@ private func handleBrewInstallError(_ error: HomebrewError, packageName: String,
             message: "An app already exists at \(path). Would you like to force install and overwrite it?",
             style: .warning,
             onOk: {
-                Task {
+                Task { @MainActor in
+                    guard package.installation(in: brewManager).canInstall else { return }
                     do {
                         try await HomebrewController.shared.installPackage(name: packageName, cask: isCask, force: true)
-                        await brewManager.refreshSpecificPackages([packageName])
+                        await brewManager.refreshSpecificPackages([HomebrewPackageID(name: packageName, isCask: isCask)])
                     } catch {
                         printOS("Error force installing \(packageName): \(error)")
                     }
@@ -3016,10 +2580,11 @@ private func handleBrewInstallError(_ error: HomebrewError, packageName: String,
             message: "Cannot install \(packageName) because it conflicts with: \(conflicts). Would you like to force install anyway?",
             style: .warning,
             onOk: {
-                Task {
+                Task { @MainActor in
+                    guard package.installation(in: brewManager).canInstall else { return }
                     do {
                         try await HomebrewController.shared.installPackage(name: packageName, cask: isCask, force: true)
-                        await brewManager.refreshSpecificPackages([packageName])
+                        await brewManager.refreshSpecificPackages([HomebrewPackageID(name: packageName, isCask: isCask)])
                     } catch {
                         printOS("Error force installing \(packageName): \(error)")
                     }
@@ -3036,7 +2601,9 @@ private func handleBrewInstallError(_ error: HomebrewError, packageName: String,
     }
 }
 
-private func handleBrewUninstallError(_ error: HomebrewError, packageName: String, brewManager: HomebrewManager) {
+private func handleBrewUninstallError(_ error: HomebrewError, package: HomebrewSearchResult, receipt: BrewReceipt, brewManager: HomebrewManager) {
+    let packageName = package.name
+    let isCask = package.isCask
     switch error {
     case .dependencyConflict(_, let dependents):
         let depList = dependents.joined(separator: ", ")
@@ -3045,16 +2612,12 @@ private func handleBrewUninstallError(_ error: HomebrewError, packageName: Strin
             message: "Cannot uninstall \(packageName) because it is required by: \(depList). Would you like to uninstall it anyway (ignoring dependencies)?",
             style: .warning,
             onOk: {
-                Task {
+                Task { @MainActor in
+                    guard package.installation(in: brewManager).package.map(BrewReceipt.init) == receipt else { return }
                     do {
-                        try await HomebrewController.shared.uninstallPackage(name: packageName, ignoreDependencies: true)
-                        let shortName = packageName.components(separatedBy: "/").last ?? packageName
-                        await MainActor.run {
-                            brewManager.installedCasks.removeAll { $0.name == packageName || $0.name == shortName }
-                            brewManager.installedFormulae.removeAll { $0.name == packageName || $0.name == shortName }
-                            brewManager.outdatedPackagesMap.removeValue(forKey: packageName)
-                            brewManager.outdatedPackagesMap.removeValue(forKey: shortName)
-                            brewManager.updateInstalledCategories()
+                        try await HomebrewController.shared.uninstallPackage(name: packageName, cask: isCask, ignoreDependencies: true)
+                        if package.installation(in: brewManager).package.map(BrewReceipt.init) == receipt {
+                            brewManager.removeInstalledPackage(package.packageID)
                         }
                     } catch {
                         printOS("Error uninstalling \(packageName) with --ignore-dependencies: \(error)")

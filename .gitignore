@@ -1,3 +1,4 @@
+# Modified for Pear Review. Keep local profiles and scan reports private.
 # Xcode
 #
 # gitignore contributors: remember to update Global/Xcode.gitignore, Objective-C.gitignore & Swift.gitignore
@@ -92,3 +93,37 @@ iOSInjectionProject/
 Builds/Export
 .claude
 Pearcleaner/Resources/Localizable.xcstrings.bak
+
+# Local scan output and compiler profiles
+*.profraw
+*.pear-scan.json
+__pycache__/
+*.pyc
+
+# Keep user data, local archives and signing files out of commits.
+*.app/
+*.dmg
+*.xcarchive/
+*.xcresult/
+*.pkg
+*.zip
+*.bundle
+*.dSYM/
+*.xcuserstate
+*.log
+*.patch
+*.p12
+*.p8
+*.pfx
+*.pem
+*.key
+*.mobileprovision
+*.provisionprofile
+*.cer
+*.keychain*
+*.private/
+Backups/
+UndoHistory.json
+*Settings.json
+.env
+.env.*

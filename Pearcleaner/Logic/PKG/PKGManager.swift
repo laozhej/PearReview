@@ -1,185 +1,66 @@
-//
-//  PKGManager.swift
-//  Pearcleaner
-//
-//  Wrapper for Apple's private PackageKit framework APIs
-//
-
+// Modified for Pear Review. Replaces the private PackageKit interface from Pearcleaner.
+// Distributed under LICENSE.md.
 import Foundation
-import AlinFoundation
 
-@available(macOS 10.5, *)
-class PKGManager {
+enum PKGManager {
+    typealias Receipt = ReceiptCatalog.Record
 
-    // MARK: - Package Enumeration
-
-    /// Get all installed packages on a volume
-    /// - Parameter volume: Volume path (default: "/")
-    /// - Returns: Array of PKReceipt objects
-    static func getAllPackages(volume: String = "/") -> [PKReceipt] {
-        guard let receipts = PKReceipt.receiptsOnVolume(atPath: volume) as? [PKReceipt] else {
-            return []
-        }
-        return receipts
+    static func getAllPackages(volume: String = "/") -> [Receipt] {
+        guard volume == "/" else { return [] }
+        return ReceiptCatalog().records
     }
 
-    // MARK: - Package Information
-
-    /// Extract package information from a PKReceipt
-    /// - Parameter receipt: PKReceipt object
-    /// - Returns: Structured PackageInfo object
-    static func getPackageInfo(from receipt: PKReceipt) -> PackageInfo? {
-        guard let packageId = receipt.packageIdentifier() as? String else {
-            return nil
-        }
-
-        let packageName = ""
-        let packageFileName = (receipt._packageName() as? String) ?? ""
-        let version = (receipt.packageVersion() as? String) ?? ""
-        let installDate = formatInstallDate(receipt.installDate())
-        let installLocation = (receipt.installPrefixPath() as? String) ?? "/"
-        let installProcessName = (receipt.installProcessName() as? String) ?? ""
-
-        // Get package groups (e.g., com.apple.group.documentation)
-        let packageGroups = (receipt.packageGroups() as? [String]) ?? []
-
-        // Get additional info string if available
-        let additionalInfo = (receipt.additionalInfo() as? String) ?? ""
-
-        // Check if package is secure/signed
-        let isSecure = receipt._isSecure()
-
-        // Get all receipt storage paths
-        let receiptStoragePaths = (receipt.receiptStoragePaths() as? [String]) ?? []
-
-        // Get receipt path (main plist file)
-        let receiptPath = receiptStoragePaths.first(where: { $0.hasSuffix(".plist") })
-            ?? "/var/db/receipts/\(packageId).plist"
-
-        // Get BOM info if available
-        var totalSizeFromBOM: Int64 = 0
-        var totalFilesInBOM: Int = 0
-
-        if let bomInfo = getBOMInfo(for: receipt) {
-            totalSizeFromBOM = bomInfo.totalSize
-            totalFilesInBOM = bomInfo.fileCount
-        }
-
+    static func getPackageInfo(from receipt: Receipt) -> PackageInfo? {
+        guard receipt.stillCurrent() else { return nil }
+        let plist = receipt.metadata
+        let date = (plist["InstallDate"] as? Date).map { String(Int($0.timeIntervalSince1970)) } ?? ""
         return PackageInfo(
-            packageId: packageId,
-            packageName: packageName,
-            packageFileName: packageFileName,
-            version: version,
-            installDate: installDate,
-            installProcessName: installProcessName,
-            bomFiles: [],
-            receiptPath: receiptPath,
-            installLocation: installLocation,
-            bomFilesLoaded: false,
-            packageGroups: packageGroups,
-            additionalInfo: additionalInfo,
-            isSecure: isSecure,
-            receiptStoragePaths: receiptStoragePaths,
-            totalSizeFromBOM: totalSizeFromBOM,
-            totalFilesInBOM: totalFilesInBOM
-        )
+            packageId: receipt.identifier, packageName: receipt.identifier,
+            packageFileName: plist["PackageFileName"] as? String ?? "",
+            version: receipt.version, installDate: date,
+            installProcessName: plist["InstallProcessName"] as? String ?? "",
+            bomFiles: [], receiptPath: receipt.files[0].path, installLocation: receipt.location,
+            packageGroups: plist["PackageGroups"] as? [String] ?? [],
+            additionalInfo: plist["AdditionalInformation"] as? String ?? "",
+            readOnly: receipt.readOnly, receiptStamps: receipt.stamps,
+            receiptStoragePaths: receipt.files.map(\.path), totalSizeFromBOM: 0, totalFilesInBOM: 0)
     }
 
-    // MARK: - BOM Operations
-
-    /// Get BOM statistics (size and file count)
-    /// - Parameter receipt: PKReceipt object
-    /// - Returns: Tuple with total size and file count, or nil if BOM not available
-    static func getBOMInfo(for receipt: PKReceipt) -> (totalSize: Int64, fileCount: Int)? {
-        guard let bomPath = findBOMPath(for: receipt) else {
-            return nil
+    /// Do not spawn a process per package just to draw the first list.
+    static func getBOMInfo(for receipt: Receipt) -> (totalSize: Int64, fileCount: Int)? {
+        guard receipt.stillCurrent(), let bom = receipt.files.first(where: { $0.pathExtension == "bom" }),
+              let data = ReceiptCatalog.read("/usr/bin/lsbom", ["-f", "-p", "s", bom.path], limit: 8 << 20),
+              let text = String(data: data, encoding: .utf8), receipt.stillCurrent() else { return nil }
+        var total: Int64 = 0, count = 0
+        for line in text.split(separator: "\n") {
+            guard let bytes = Int64(line), bytes >= 0, total <= Int64.max - bytes else { return nil }
+            total += bytes
+            count += 1
         }
-
-        guard let bom = PKBOM(bomPath: bomPath) else {
-            return nil
-        }
-
-        let totalSize = Int64(bom.totalSize())
-        let fileCount = Int(bom.fileCount())
-
-        return (totalSize, fileCount)
+        return (total, count)
     }
 
-    /// Get all files from package BOM
-    /// - Parameters:
-    ///   - receipt: PKReceipt object
-    ///   - installLocation: Install prefix path
-    /// - Returns: Array of absolute file paths
-    static func getPackageFiles(receipt: PKReceipt, installLocation: String) -> [String] {
-        guard let enumerator = receipt._directoryEnumerator() as? NSEnumerator else {
-            return []
-        }
-
-        var files: [String] = []
-        let prefixPath = installLocation.hasSuffix("/") ? installLocation : installLocation + "/"
-
-        while let path = enumerator.nextObject() as? String {
-            // Build absolute path
-            let absolutePath: String
-            if path.hasPrefix("/") {
-                absolutePath = path
-            } else {
-                absolutePath = prefixPath + path
-            }
-
-            // Filter out Apple resource fork files
-            if !absolutePath.contains("._") {
-                files.append(absolutePath)
-            }
-        }
-
-        return files
+    static func getPackageFiles(receipt: Receipt, installLocation: String) -> [String] {
+        readPackageFiles(receipt: receipt, installLocation: installLocation) ?? []
     }
 
-    /// Find BOM file path for a receipt
-    /// - Parameter receipt: PKReceipt object
-    /// - Returns: BOM file path or nil if not found
-    private static func findBOMPath(for receipt: PKReceipt) -> String? {
-        guard let receiptPaths = receipt.receiptStoragePaths() as? [String] else {
-            return nil
-        }
-
-        // Find .bom file in receipt storage paths
-        return receiptPaths.first(where: { $0.hasSuffix(".bom") })
+    static func readPackageFiles(receipt: Receipt, installLocation: String) -> [String]? {
+        guard receipt.location == installLocation, receipt.stillCurrent() else { return nil }
+        guard receipt.files.contains(where: { $0.pathExtension == "bom" }) else { return [] }
+        // Large, valid receipts can take more than 12 seconds to export.
+        guard let data = ReceiptCatalog.read("/usr/sbin/pkgutil", ["--export-plist", receipt.identifier],
+                                             limit: 16 << 20, timeout: 45),
+              receipt.stillCurrent() else { return nil }
+        return ReceiptCatalog.manifest(data, for: receipt)
     }
 
-    // MARK: - Package Removal
-
-    /// Get all receipt file paths that need to be deleted to forget a package
-    /// - Parameter receipt: PKReceipt object
-    /// - Returns: Array of file paths to delete
-    static func getReceiptFilePaths(for receipt: PKReceipt) -> [String] {
-        return (receipt.receiptStoragePaths() as? [String]) ?? []
-    }
-
-    // MARK: - Helpers
-
-    /// Format install date from PKReceipt
-    /// - Parameter date: Date object from receipt
-    /// - Returns: Formatted date string or Unix timestamp
-    private static func formatInstallDate(_ date: Any?) -> String {
-        if let date = date as? Date {
-            return String(Int(date.timeIntervalSince1970))
-        }
-        return ""
-    }
-
-    /// Check if a package is secure/signed
-    /// - Parameter receipt: PKReceipt object
-    /// - Returns: True if package is secure
-    static func isPackageSecure(receipt: PKReceipt) -> Bool {
-        return receipt._isSecure()
-    }
-
-    /// Get package groups
-    /// - Parameter receipt: PKReceipt object
-    /// - Returns: Array of group identifiers
-    static func getPackageGroups(receipt: PKReceipt) -> [String] {
-        return (receipt.packageGroups() as? [String]) ?? []
+    /// Validate metadata and storage identities again just before using the review.
+    static func current(_ package: PackageInfo) -> Receipt? {
+        guard let record = getAllPackages().first(where: { $0.identifier == package.packageId }),
+              record.stamps == package.receiptStamps, record.readOnly == package.readOnly,
+              record.files.map(\.path) == package.receiptStoragePaths,
+              let now = getPackageInfo(from: record), now.version == package.version,
+              now.installDate == package.installDate, now.installLocation == package.installLocation else { return nil }
+        return record
     }
 }

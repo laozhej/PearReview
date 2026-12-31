@@ -1,3 +1,4 @@
+// Modified for the personal Pear Review build on 2026-12-29.
 //
 //  HomebrewUpdateChecker.swift
 //  Pearcleaner
@@ -175,13 +176,7 @@ class HomebrewUpdateChecker {
 
         // Process outdated formulae (CLI tools) if enabled - no API calls needed
         if includeFormulae {
-            // Get the set of cask names we've already processed
-            let processedCasks = Set(brewApps.compactMap { $0.cask })
-
             for outdatedPkg in outdatedPackages where !outdatedPkg.isCask {
-                // Skip if this formula name matches a cask we already processed
-                guard !processedCasks.contains(outdatedPkg.name) else { continue }
-
                 // Clean versions for comparison (same logic as casks)
                 let installedClean = outdatedPkg.installedVersion.stripBrewRevisionSuffix()
                 let availableClean = outdatedPkg.availableVersion.stripBrewRevisionSuffix()
@@ -200,7 +195,7 @@ class HomebrewUpdateChecker {
                 let formulaAppInfo = AppInfo(
                     id: UUID(),
                     path: URL(fileURLWithPath: "\(HomebrewController.shared.brewPrefix)/bin/\(outdatedPkg.name)"), // Placeholder path
-                    bundleIdentifier: "com.homebrew.formula.\(outdatedPkg.name)",
+                    bundleIdentifier: HomebrewPackageID.formulaBundleIdentifier(outdatedPkg.name),
                     appName: outdatedPkg.name,
                     appVersion: outdatedPkg.installedVersion,
                     appBuildNumber: nil,  // Formulae don't have build numbers

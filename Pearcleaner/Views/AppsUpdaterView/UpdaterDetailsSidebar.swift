@@ -1,3 +1,4 @@
+// Modified for the personal Pear Review build on 2026-12-29.
 //
 //  UpdaterHiddenSidebar.swift
 //  Pearcleaner
@@ -12,38 +13,24 @@ import AlinFoundation
 
 // Main updater hidden sidebar view
 struct UpdaterDetailsSidebar: View {
-    @Binding var hiddenSidebar: Bool
     @Binding var sources: UpdaterSourcesSettings
     @Binding var display: UpdaterDisplaySettings
-    @EnvironmentObject var updateManager: UpdateManager
-    @Environment(\.colorScheme) var colorScheme
-    @AppStorage("settings.interface.animationEnabled") private var animationEnabled: Bool = true
 
     var body: some View {
-        if hiddenSidebar {
-            HStack {
-                Spacer()
-
-                VStack(alignment: .leading, spacing: 14) {
-                    UpdaterSourceCheckboxSection(
-                        sources: $sources,
-                        display: $display
-                    )
-                    Divider()
-                    UpdaterHiddenAppsSection()
-                    Spacer()
-                    UpdaterHiddenSidebarFooter()
-                }
-                .padding()
-                .frame(width: 280)
-                .ifGlassSidebar()
-                .padding([.trailing, .bottom], 20)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                UpdaterSourceCheckboxSection(sources: $sources, display: $display)
+                Divider()
+                UpdaterHiddenAppsSection()
             }
-            .background(.black.opacity(0.00000000001))
-            .transition(.move(edge: .trailing))
-            .onTapGesture {
-                hiddenSidebar = false
-            }
+            .padding()
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            UpdaterHiddenSidebarFooter()
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(12)
+                .background(.bar)
         }
     }
 }
@@ -53,285 +40,85 @@ struct UpdaterSourceCheckboxSection: View {
     @Binding var sources: UpdaterSourcesSettings
     @Binding var display: UpdaterDisplaySettings
     @EnvironmentObject var updateManager: UpdateManager
-    @Environment(\.colorScheme) var colorScheme
-    @State private var isResetting = false
-    @State private var showResetConfirmation = false
+
+    private func enabled(_ flag: Binding<Bool>, source: UpdateSource) -> Binding<Bool> {
+        Binding(get: { flag.wrappedValue }) { value in
+            flag.wrappedValue = value
+            if value {
+                Task { await updateManager.scanIfNeeded(sources: [source]) }
+            } else {
+                updateManager.updatesBySource[source] = nil
+            }
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            // Header
-            Text("Categories")
+            Text("Update sources")
                 .font(.headline)
-                .fontWeight(.semibold)
-                .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
+                .accessibilityAddTraits(.isHeader)
 
-            // App Store checkbox with reset button
-            HStack(spacing: 8) {
-                Toggle(isOn: Binding(
-                    get: { sources.appStore.enabled },
-                    set: { newValue in
-                        sources.appStore.enabled = newValue
-                        if newValue {
-                            Task { await updateManager.scanIfNeeded(sources: [.appStore]) }
-                        } else {
-                            updateManager.updatesBySource[.appStore] = nil
-                        }
-                    }
-                )) {
-                    HStack(spacing: 8) {
-                        Image(systemName: ifOSBelow(macOS: 14) ? "cart.fill" : "storefront.fill")
-                            .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                            .font(.caption)
-                            .frame(width: 16)
-
-                        Text("App Store")
-                            .font(.caption)
-                            .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                    }
-                }
-                .toggleStyle(CircleCheckboxToggleStyle())
-
-                Spacer()
-
-                // Reset button
-                Button(action: {
-                    showResetConfirmation = true
-                }) {
-                    if isResetting {
-                        ProgressView()
-                            .controlSize(.small)
-                    } else {
-                        Image(systemName: "wrench.fill")
-                            .resizable()
-                            .scaledToFit()
-                            .frame(width: 15, height: 15)
-                            .contentShape(Rectangle())
-                            .foregroundStyle(.blue)
-                            .help("Reset App Store (fixes stuck downloads)")
-                    }
-                }
-                .buttonStyle(.plain)
-                .disabled(isResetting)
-                .confirmationDialog(
-                    "Reset App Store?",
-                    isPresented: $showResetConfirmation,
-                    titleVisibility: .visible
-                ) {
-                    Button("Reset", role: .destructive) {
-                        Task {
-                            await performReset()
-                        }
-                    }
-                    Button("Cancel", role: .cancel) {}
-                } message: {
-                    Text("This will:\n• Quit App Store and related processes\n• Clear download cache\n• Fix stuck or failed downloads\n\nYou may need to sign in again.")
+            HStack {
+                Toggle(isOn: enabled($sources.appStore.enabled, source: .appStore)) {
+                    Label("App Store", systemImage: ifOSBelow(macOS: 14) ? "cart.fill" : "storefront.fill")
                 }
             }
 
-            // Homebrew checkbox with auto-updates toggle
-            HStack(spacing: 8) {
-                Toggle(isOn: Binding(
-                    get: { sources.homebrew.enabled },
-                    set: { newValue in
-                        sources.homebrew.enabled = newValue
-                        if newValue {
-                            Task { await updateManager.scanIfNeeded(sources: [.homebrew]) }
-                        } else {
-                            updateManager.updatesBySource[.homebrew] = nil
-                        }
-                    }
-                )) {
-                    HStack(spacing: 8) {
-                        Image(systemName: "mug")
-                            .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                            .font(.caption)
-                            .frame(width: 16)
-
-                        Text("Homebrew")
-                            .font(.caption)
-                            .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                    }
-                }
-                .toggleStyle(CircleCheckboxToggleStyle())
-
-                Spacer()
-
-                // Auto-updates button
-                Button(action: {
-                    sources.homebrew.showAutoUpdates.toggle()
+            Toggle(isOn: enabled($sources.homebrew.enabled, source: .homebrew)) {
+                Label("Homebrew", systemImage: "mug")
+            }
+            Toggle("Show auto-updating apps in Homebrew", isOn: Binding(
+                get: { sources.homebrew.showAutoUpdates },
+                set: { value in
+                    sources.homebrew.showAutoUpdates = value
                     Task { await updateManager.scanIfNeeded(sources: [.homebrew]) }
-                }) {
-                    Image(systemName: "square.and.arrow.up.fill")
-                        .resizable()
-                        .scaledToFit()
-                        .frame(width: 15, height: 15)
-                        .foregroundStyle(sources.homebrew.showAutoUpdates ? .orange : ThemeColors.shared(for: colorScheme).secondaryText)
-                        .contentShape(Rectangle())
-                        .help(sources.homebrew.showAutoUpdates ? "Hide auto-updating apps from Homebrew" : "Show auto-updating apps in Homebrew")
-
                 }
-                .buttonStyle(.plain)
+            ))
+            .disabled(!sources.homebrew.enabled)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.leading, 20)
+
+            Toggle(isOn: enabled($sources.sparkle.enabled, source: .sparkle)) {
+                Label("Sparkle", systemImage: "sparkles")
             }
-
-            HStack(spacing: 8) {
-                Toggle(isOn: Binding(
-                    get: { sources.sparkle.enabled },
-                    set: { newValue in
-                        sources.sparkle.enabled = newValue
-                        if newValue {
-                            Task { await updateManager.scanIfNeeded(sources: [.sparkle]) }
-                        } else {
-                            updateManager.updatesBySource[.sparkle] = nil
-                        }
-                    }
-                )) {
-                    HStack(spacing: 8) {
-                        Image(systemName: "sparkles")
-                            .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                            .font(.caption)
-                            .frame(width: 16)
-
-                        Text("Sparkle")
-                            .font(.caption)
-                            .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                    }
-                }
-                .toggleStyle(CircleCheckboxToggleStyle())
-
-                Spacer()
-
-                // Pre-releases button
-                Button(action: {
-//                    let wasEnabled = sources.sparkle.includePreReleases
-                    sources.sparkle.includePreReleases.toggle()
-
-                    if sources.sparkle.includePreReleases {
-                        // Enabling - rescan to find pre-releases
+            Toggle("Enable pre-releases", isOn: Binding(
+                get: { sources.sparkle.includePreReleases },
+                set: { value in
+                    sources.sparkle.includePreReleases = value
+                    if value {
                         Task { await updateManager.scanIfNeeded(sources: [.sparkle]) }
                     } else {
-                        // Disabling - filter existing data without rescanning
                         updateManager.removePreReleaseApps(from: .sparkle)
                     }
-                }) {
-                    if #available(macOS 14.0, *) {
-                        Image(systemName: sources.sparkle.includePreReleases ? "flask.fill" : "flask")
-                            .resizable()
-                            .scaledToFit()
-                            .frame(width: 15, height: 15)
-                            .foregroundStyle(sources.sparkle.includePreReleases ? .green : ThemeColors.shared(for: colorScheme).secondaryText)
-                            .contentShape(Rectangle())
-                            .help(sources.sparkle.includePreReleases ? "Disable pre-releases" : "Enable pre-releases")
-                    } else {
-                        Image(systemName: "testtube.2")
-                            .resizable()
-                            .scaledToFit()
-                            .frame(width: 15, height: 15)
-                            .foregroundStyle(sources.sparkle.includePreReleases ? .green : ThemeColors.shared(for: colorScheme).secondaryText)
-                            .contentShape(Rectangle())
-                            .help(sources.sparkle.includePreReleases ? "Disable pre-releases" : "Enable pre-releases")
-                    }
                 }
-                .buttonStyle(.plain)
+            ))
+            .disabled(!sources.sparkle.enabled)
+            .padding(.leading, 20)
 
+            Divider()
+            Text("Categories")
+                .font(.headline)
+                .accessibilityAddTraits(.isHeader)
+            Toggle(isOn: $display.showCurrent) {
+                Label("Current", systemImage: "checkmark.circle")
             }
-
-            // Current apps toggle
-            Toggle(isOn: Binding(
-                get: { display.showCurrent },
-                set: { newValue in
-                    display.showCurrent = newValue
-                }
-            )) {
-                HStack(spacing: 8) {
-                    Image(systemName: "checkmark.circle")
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                        .font(.caption)
-                        .frame(width: 16)
-
-                    Text("Current")
-                        .font(.caption)
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                }
-            }
-            .toggleStyle(CircleCheckboxToggleStyle())
             .help("Show apps that are already up-to-date")
-
-            // Unsupported apps toggle
-            Toggle(isOn: Binding(
-                get: { display.showUnsupported },
-                set: { newValue in
-                    display.showUnsupported = newValue
-                }
-            )) {
-                HStack(spacing: 8) {
-                    Image(systemName: "questionmark.circle")
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                        .font(.caption)
-                        .frame(width: 16)
-
-                    Text("Unsupported")
-                        .font(.caption)
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                }
+            Toggle(isOn: $display.showUnsupported) {
+                Label("Unsupported", systemImage: "questionmark.circle")
             }
-            .toggleStyle(CircleCheckboxToggleStyle())
             .help("Show apps without a supported update mechanism")
-
-
         }
+        .toggleStyle(.checkbox)
     }
 
     // MARK: - Private Methods
 
-    /// Performs App Store reset operation
-    private func performReset() async {
-        isResetting = true
-
-        let result = await AppStoreReset.reset()
-
-        await MainActor.run {
-            isResetting = false
-
-            switch result {
-            case .success:
-                // Show success notification
-                showToast("App Store reset successfully", type: .success)
-
-                // Optionally rescan for updates after reset
-                Task {
-                    try? await Task.sleep(nanoseconds: 1_000_000_000) // Wait 1 second
-                    await updateManager.scanIfNeeded(forceReload: true, sources: [.appStore])
-                }
-
-            case .failure(let error):
-                // Show error notification
-                showToast("Reset failed: \(error)", type: .error)
-            }
-        }
-    }
-
-    /// Shows a toast notification
-    private func showToast(_ message: String, type: ToastType) {
-        // Use AppState's toast system if available
-        NotificationCenter.default.post(
-            name: NSNotification.Name("ToastNotification"),
-            object: nil,
-            userInfo: ["message": message, "type": type.rawValue]
-        )
-    }
-
-    /// Toast notification types
-    private enum ToastType: String {
-        case success
-        case error
-    }
 }
 
 // Hidden apps section component (combines header, list, and manual hide)
 struct UpdaterHiddenAppsSection: View {
     @StateObject private var appState = AppState.shared
     @EnvironmentObject var updateManager: UpdateManager
-    @Environment(\.colorScheme) var colorScheme
 
     private var availableApps: [AppInfo] {
         let hiddenBundleIds = Set(updateManager.hiddenUpdates.map { $0.appInfo.bundleIdentifier })
@@ -341,62 +128,49 @@ struct UpdaterHiddenAppsSection: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            // Header with count and plus button
-            HStack(spacing: 8) {
-                Text("Hidden")
-                    .font(.headline)
-                    .fontWeight(.semibold)
-                    .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-
-                Text(verbatim: "(\(updateManager.hiddenUpdates.count))")
-                    .font(.headline)
-                    .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-
+            HStack(spacing: 6) {
+                HStack(spacing: 6) {
+                    Text("Hidden")
+                    Text(updateManager.hiddenUpdates.count, format: .number)
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
+                .font(.headline)
+                .accessibilityElement(children: .combine)
+                .accessibilityAddTraits(.isHeader)
                 Spacer()
-
                 Menu {
-                    if availableApps.isEmpty {
+                    let apps = availableApps
+                    if apps.isEmpty {
                         Text("All updates are hidden")
-                            .disabled(true)
                     } else {
-                        ForEach(availableApps, id: \.bundleIdentifier) { app in
-                            Button {
-                                hideApp(app)
-                            } label: {
-                                HStack {
-                                    if let icon = app.appIcon {
-                                        Image(nsImage: icon)
-                                            .resizable()
-                                            .frame(width: 16, height: 16)
-                                    }
-                                    Text(app.appName)
+                        ForEach(apps, id: \.path) { app in
+                            Button { hideApp(app) } label: {
+                                if let icon = app.appIcon {
+                                    Image(nsImage: icon)
+                                        .resizable()
+                                        .frame(width: 16, height: 16)
                                 }
+                                Text(verbatim: app.appName)
                             }
                         }
                     }
                 } label: {
-                    Image(systemName: "plus.circle.fill")
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).accent)
-                        .font(.title3)
+                    Label("Manually hide an app from update checks", systemImage: "plus")
+                        .labelStyle(.iconOnly)
                 }
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
+                .fixedSize()
                 .help("Manually hide an app from update checks")
             }
 
-            // List of hidden apps
             if updateManager.hiddenUpdates.isEmpty {
-                Text("No hidden updates")
-                    .font(.caption)
-                    .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                    .italic()
-                    .padding(.top, 4)
+                Text("No hidden updates").foregroundStyle(.secondary)
             } else {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 4) {
-                        ForEach(updateManager.hiddenUpdates) { app in
-                            UpdaterHiddenAppRow(app: app)
-                        }
+                LazyVStack(alignment: .leading, spacing: 8) {
+                    ForEach(updateManager.hiddenUpdates) { app in
+                        UpdaterHiddenAppRow(app: app)
                     }
                 }
             }
@@ -446,8 +220,6 @@ struct UpdaterHiddenAppsSection: View {
 struct UpdaterHiddenAppRow: View {
     let app: UpdateableApp
     @EnvironmentObject var updateManager: UpdateManager
-    @Environment(\.colorScheme) var colorScheme
-    @State private var isHovered = false
 
     private var sourceIcon: String {
         switch app.source {
@@ -459,104 +231,55 @@ struct UpdaterHiddenAppRow: View {
         }
     }
 
-    private var sourceColor: Color {
-        switch app.source {
-        case .appStore: return .blue
-        case .homebrew: return .orange
-        case .sparkle: return .purple
-        case .unsupported: return .gray
-        case .current: return .green
-        }
-    }
-
     var body: some View {
         HStack(spacing: 8) {
-            // App icon (use actual icon if available, fallback to source icon)
-            if let appIcon = app.appInfo.appIcon {
-                Image(nsImage: appIcon)
-                    .resizable()
-                    .aspectRatio(contentMode: .fit)
-                    .frame(width: 32, height: 32)
-                    .cornerRadius(6)
-            } else {
-                // Fallback to source icon with colored background
-                ZStack {
-                    Circle()
-                        .fill(sourceColor.opacity(0.2))
-                        .frame(width: 32, height: 32)
-
-                    Image(systemName: sourceIcon)
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(sourceColor)
+            Group {
+                if let icon = app.appInfo.appIcon {
+                    Image(nsImage: icon).resizable().scaledToFit()
+                } else {
+                    Image(systemName: sourceIcon).font(.title3)
                 }
             }
+            .frame(width: 28, height: 28)
+            .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 2) {
+                Text(verbatim: app.appInfo.appName)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help(app.appInfo.appName)
                 HStack(spacing: 4) {
-                    Text(app.appInfo.appName)
-                        .lineLimit(1)
-
-                    if let ignoredVersion = updateManager.getIgnoredVersion(for: app) {
-                        Text("(Skipped \(ignoredVersion))")
-                            .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                    } else {
-                        Text("(Hidden)")
-                            .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
+                    Text(LocalizedStringKey(app.source.rawValue))
+                    if let version = updateManager.getIgnoredVersion(for: app) {
+                        Text("(Skipped \(version))")
                     }
                 }
-                .font(.caption)
-                .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-
-                HStack(spacing: 4) {
-                    Image(systemName: sourceIcon)
-                        .font(.caption2)
-                        .foregroundStyle(sourceColor)
-
-                    Text(app.source.rawValue.capitalized)
-                        .font(.caption2)
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                }
+                .font(.callout)
+                .foregroundStyle(.secondary)
             }
+            .accessibilityElement(children: .combine)
+            .frame(maxWidth: .infinity, alignment: .leading)
 
-            Spacer()
-
-            // Unhide button
             Button {
-                Task {
-                    await updateManager.unhideApp(app)
-                }
+                Task { await updateManager.unhideApp(app) }
             } label: {
-                Image(systemName: "eye")
-                    .foregroundStyle(ThemeColors.shared(for: colorScheme).accent)
+                Label("Unhide update", systemImage: "eye").labelStyle(.iconOnly)
             }
             .buttonStyle(.borderless)
+            .accessibilityValue(Text(verbatim: app.appInfo.appName))
             .help("Unhide update")
         }
-        .padding(8)
-        .background(ThemeColors.shared(for: colorScheme).secondaryText.opacity(isHovered ? 0.15 : 0.1))
-        .cornerRadius(6)
-        .onHover { hovered in
-            withAnimation(.easeInOut(duration: 0.2)) {
-                isHovered = hovered
-            }
-        }
+        .padding(.vertical, 2)
     }
 }
 
 // Footer component
 struct UpdaterHiddenSidebarFooter: View {
-    @Environment(\.colorScheme) var colorScheme
     @EnvironmentObject var updateManager: UpdateManager
     @AppStorage("settings.updater.debugLogging") private var debugLogging: Bool = true
 
     var body: some View {
         HStack {
-            Text("Click to dismiss")
-                .font(.caption)
-                .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-
-            Spacer()
-
             Toggle(isOn: Binding(
                 get: { debugLogging },
                 set: { newValue in
@@ -568,11 +291,9 @@ struct UpdaterHiddenSidebarFooter: View {
                     }
                 }
             )) {
-                Text("Debug")
-                    .font(.caption)
-                    .foregroundStyle(.orange)
+                Text("Debug logging")
             }
-            .toggleStyle(CircleCheckboxToggleStyle())
+            .toggleStyle(.checkbox)
             .help("Enable verbose logging and bundle cache flushing for troubleshooting")
         }
     }

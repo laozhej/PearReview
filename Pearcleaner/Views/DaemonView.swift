@@ -1,3 +1,4 @@
+// Modified for the personal Pear Review build on 2026-12-29.
 //
 //  DaemonView.swift
 //  Pearcleaner
@@ -37,12 +38,14 @@ struct LaunchItem: Identifiable, Hashable, Equatable {
 struct DaemonView: View {
     @EnvironmentObject var appState: AppState
     @Environment(\.colorScheme) var colorScheme
-    @ObservedObject private var consoleManager = GlobalConsoleManager.shared
     @State private var launchItems: [LaunchItem] = []
     @State private var isLoading: Bool = false
     @State private var lastRefreshDate: Date?
     @State private var selectedFilter: LaunchItemFilter = .all
     @State private var searchText: String = ""
+    @State private var selectedService: LaunchItem.ID?
+    @State private var sortOrder: [KeyPathComparator<LaunchItem>] = [.init(\.label)]
+    @FocusState private var tableFocused: Bool
     @AppStorage("settings.interface.scrollIndicators") private var scrollIndicators: Bool = false
     
     enum LaunchItemFilter: String, CaseIterable {
@@ -75,7 +78,8 @@ struct DaemonView: View {
             items = items.filter { item in
                 item.label.localizedCaseInsensitiveContains(searchText) ||
                 item.path.localizedCaseInsensitiveContains(searchText) ||
-                (item.bundlePath?.localizedCaseInsensitiveContains(searchText) ?? false)
+                (item.bundlePath?.localizedCaseInsensitiveContains(searchText) ?? false) ||
+                item.embeddedPlistPaths.contains { $0.localizedCaseInsensitiveContains(searchText) }
             }
         }
         
@@ -84,11 +88,11 @@ struct DaemonView: View {
         case .all:
             return items
         case .loaded:
-            return items.filter { isItemLoaded($0) }
+            return items.filter(\.isLoaded)
         case .unloaded:
-            return items.filter { !isItemLoaded($0) }
+            return items.filter { !$0.isLoaded }
         case .running:
-            return items.filter { isItemRunning($0) }
+            return items.filter(\.isRunning)
         case .agents:
             return items.filter { $0.type == .agent }
         case .daemons:
@@ -98,175 +102,43 @@ struct DaemonView: View {
         }
     }
     
-    private func isItemLoaded(_ item: LaunchItem) -> Bool {
-        // Simple logic: if status is "Not Loaded", it's not loaded
-        // If it has any other status, it was found in launchctl list and is loaded
-        return item.status != "Not Loaded"
-    }
-
-    private func isItemRunning(_ item: LaunchItem) -> Bool {
-        // An item is running if it's loaded AND has a PID (same logic as friendlyStatus)
-        if item.status == "Not Loaded" {
-            return false
-        }
-        
-        if let statusCode = Int(item.status), statusCode == 0 {
-            return item.pid != nil && item.pid != "-" && !item.pid!.isEmpty
-        }
-        
-        return false
-    }
-    
-    private func friendlyStatus(for item: LaunchItem) -> String {
-        // Handle our custom "Not Loaded" status first
-        if item.status == "Not Loaded" {
-            return "Not Loaded"
-        }
-        
-        // Check if it's a numeric status code
-        if let statusCode = Int(item.status) {
-            switch statusCode {
-            case 0:
-                // If it has a PID, it's running, otherwise it's just loaded but not active
-                if item.pid != nil && item.pid != "-" && !item.pid!.isEmpty {
-                    return "Running"
-                } else {
-                    return "Loaded"
-                }
-            case -1:
-                return "Error (Exit -1)"
-            case -2:
-                return "Error (Exit -2)"
-            case -3:
-                return "Error (Exit -3)"
-            default:
-                if statusCode > 0 {
-                    return "Error (Exit \(statusCode))"
-                } else {
-                    return "Error (\(statusCode))"
-                }
-            }
-        }
-        
-        // Handle text status (shouldn't happen with new logic, but just in case)
-        return item.status.capitalized
-    }
-    
     var body: some View {
+        let visible = filteredItems.sorted(using: sortOrder)
         VStack(alignment: .leading, spacing: 0) {
-            
-            // Search bar
-            HStack {
-                Image(systemName: "magnifyingglass")
-                    .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-
-                TextField("Search...", text: $searchText)
-                    .textFieldStyle(.plain)
-                    .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-
-                if !searchText.isEmpty {
-                    Button {
-                        searchText = ""
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
+            UtilityListHeader(search: $searchText, lastRefresh: lastRefreshDate, submit: {
+                guard !isLoading, let first = visible.first else { return }
+                selectedService = first.id
+                tableFocused = true
+            }) {
+                if !isLoading && !visible.isEmpty {
+                    Text(visible.count == 1 ? LocalizedStringKey("1 service") : "\(visible.count) services")
+                    if selectedFilter == .all {
+                        let loaded = visible.lazy.filter(\.isLoaded).count
+                        Text("\(loaded) loaded")
+                        Text("\(visible.count - loaded) not loaded")
                     }
-                    .buttonStyle(.plain)
                 }
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .foregroundStyle(ThemeColors.shared(for: colorScheme).accent)
-            .controlGroup(Capsule(style: .continuous), level: .primary)
-            .padding(.top, 5)
-
             if isLoading {
-                VStack(alignment: .center, spacing: 10) {
-                    Spacer()
-                    ProgressView()
-                        .scaleEffect(1.5)
-                    Text("Loading launch services...")
-                        .font(.title2)
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                    Spacer()
-                }
-                .frame(maxWidth: .infinity)
-            } else if filteredItems.isEmpty {
-                VStack(alignment: .center) {
-                    Spacer()
-                    Image(systemName: selectedFilter.systemImage)
-                        .font(.system(size: 48))
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                    Text(launchItems.isEmpty ? "No launch services found" : "No items match the current filters")
-                        .font(.title2)
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                    if !searchText.isEmpty {
-                        Text("Try adjusting your search or filters")
-                            .font(.caption)
-                            .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
+                ProgressView("Loading launch services...")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if visible.isEmpty {
+                if selectedFilter != .all || !searchText.isEmpty {
+                    UtilityListEmptyState(message: "No items match the current filters", icon: "magnifyingglass",
+                                          action: selectedFilter == .all ? "Clear Search" : "Clear Filters") {
+                        searchText = ""
+                        selectedFilter = .all
                     }
-                    Spacer()
+                } else {
+                    UtilityListEmptyState(message: "No launch services found", icon: "gearshape.2",
+                                          action: "Refresh", perform: refreshLaunchItems)
                 }
-                .frame(maxWidth: .infinity)
             } else {
-                
-                // Stats header
-                HStack {
-                    Text("\(filteredItems.count) service\(filteredItems.count == 1 ? "" : "s")")
-                        .font(.caption)
-                        .monospacedDigit()
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-
-                    if selectedFilter == .all && !launchItems.isEmpty {
-                        let loadedCount = filteredItems.filter { isItemLoaded($0) }.count
-                        let unloadedCount = filteredItems.count - loadedCount
-
-                        Text(verbatim: "•")
-                            .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-
-                        Text("\(loadedCount) loaded")
-                            .font(.caption)
-                            .monospacedDigit()
-                            .foregroundStyle(.blue)
-
-                        Text(verbatim: "•")
-                            .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-
-                        Text("\(unloadedCount) not loaded")
-                            .font(.caption)
-                            .monospacedDigit()
-                            .foregroundStyle(.orange)
-                    }
-
-                    Spacer()
-
-                    if let lastRefresh = lastRefreshDate {
-                        TimelineView(.periodic(from: lastRefresh, by: 1.0)) { _ in
-                            Text("Updated \(formatRelativeTime(lastRefresh))")
-                                .font(.caption)
-                                .monospacedDigit()
-                                .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                        }
-                    }
-                }
-                .padding(.vertical)
-
-                ScrollView {
-                    LazyVStack(spacing: 8) {
-                        ForEach(filteredItems, id: \.id) { item in
-                            LaunchItemRowView(item: item) {
-                                refreshLaunchItems()
-                            }
-                        }
-                    }
-                }
-                .scrollIndicators(scrollIndicators ? .automatic : .never)
+                serviceTable(visible)
             }
-            
-//            Spacer()
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .padding([.horizontal], 20)
+        .padding(.horizontal, 20)
         .onAppear {
             if launchItems.isEmpty {
                 refreshLaunchItems()
@@ -275,70 +147,114 @@ struct DaemonView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("DaemonViewShouldRefresh"))) { _ in
             refreshLaunchItems()
         }
-        .toolbarBackground(.hidden, for: .windowToolbar)
         .toolbar {
-            TahoeToolbarItem(placement: .navigation) {
-                VStack(alignment: .leading) {
-                    Text("Launch Services Manager")
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-                        .font(.title2)
-                        .fontWeight(.bold)
-                    Text("Manage launch agents, daemons, and XPC services")
-                        .font(.callout)
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                }
-            }
-
-            ToolbarItem { Spacer() }
-
-            TahoeToolbarItem(isGroup: true) {
-                Button {
-                    withAnimation(.spring(response: 0.4, dampingFraction: 0.8)) {
-                        consoleManager.showConsole.toggle()
-                    }
-                } label: {
-                    Label("Console", systemImage: consoleManager.showConsole ? "terminal.fill" : "terminal")
-                }
-                .help("Toggle console output")
-                
+            ToolbarItemGroup(placement: .primaryAction) {
                 Menu {
-                    ForEach(LaunchItemFilter.allCases, id: \.self) { filter in
-                        Button {
-                            selectedFilter = filter
-                        } label: {
-                            Label(filter.rawValue, systemImage: filter.systemImage)
+                    Picker("Filter", selection: $selectedFilter) {
+                        ForEach(LaunchItemFilter.allCases, id: \.self) { filter in
+                            Label(LocalizedStringKey(filter.rawValue), systemImage: filter.systemImage).tag(filter)
                         }
                     }
+                    .pickerStyle(.inline)
                 } label: {
-                    Label(selectedFilter.rawValue, systemImage: selectedFilter.systemImage)
+                    Label(LocalizedStringKey(selectedFilter.rawValue), systemImage: selectedFilter.systemImage)
                 }
                 .labelStyle(.titleAndIcon)
-                .menuIndicator(.hidden)
+                .help("Filter")
 
                 Button {
                     refreshLaunchItems()
                 } label: {
-                    Label("Refresh", systemImage: "arrow.counterclockwise")
+                    Label("Refresh", systemImage: "arrow.clockwise")
                 }
+                .help("Refresh")
                 .disabled(isLoading)
-
-
             }
-
+            WindowPanels()
         }
     }
-    
+
+    private func serviceTable(_ visible: [LaunchItem]) -> some View {
+        GeometryReader { geometry in
+            // Table adds intercolumn spacing, edge insets and a potential scroll bar
+            // beyond the specified column widths. Measure the table, not the screen.
+            serviceRows(visible, compact: geometry.size.width < 1024)
+        }
+    }
+
+    private func serviceRows(_ visible: [LaunchItem], compact: Bool) -> some View {
+        Table(visible, selection: $selectedService, sortOrder: $sortOrder) {
+            TableColumn("Name", value: \.label) { item in
+                HStack(spacing: 8) {
+                    Image(systemName: item.type.systemImage)
+                        .frame(width: 18)
+                        .accessibilityHidden(true)
+                    Text(verbatim: item.label)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(Text(verbatim: item.label))
+                }
+            }
+            .width(min: 150, ideal: 205)
+
+            TableColumn("Type", value: \.typeTitle) { item in
+                Text(item.typeTitle).lineLimit(1).help(item.typeTitle)
+            }
+            .width(min: 88, ideal: 106, max: 220)
+
+            TableColumn("Status", value: \.statusTitle) { item in
+                HStack(spacing: 5) {
+                    Image(systemName: item.statusSymbol)
+                        .foregroundStyle(item.statusColor)
+                        .accessibilityHidden(true)
+                    Text(item.statusTitle).lineLimit(1)
+                }
+                .help(item.statusTitle)
+            }
+            .width(min: 90, ideal: 108, max: 200)
+
+            TableColumn("PID", value: \.processNumber) { item in
+                Text(verbatim: item.processNumber > 0 ? String(item.processNumber) : "—")
+                    .monospacedDigit()
+            }
+            .width(min: 50, ideal: 55, max: 100)
+
+            TableColumn("Location", value: \.path) { item in
+                ServiceLocation(item: item)
+            }
+            .width(min: 90, ideal: 150)
+
+            TableColumn("Actions") { item in
+                ServiceActions(item: item, compact: compact, onUpdate: refreshLaunchItems).id(item.id)
+            }
+            .width(min: 56, ideal: compact ? 64 : 215, max: compact ? 96 : 360)
+        }
+        .tableStyle(.inset(alternatesRowBackgrounds: true))
+        .scrollIndicators(scrollIndicators ? .automatic : .never)
+        .focused($tableFocused)
+        .contextMenu(forSelectionType: LaunchItem.ID.self) { ids in
+            if let id = ids.first, let item = visible.first(where: { $0.id == id }),
+               let path = item.revealPath {
+                Button("Show in Finder") { item.reveal(path) }
+                Button("Copy Path") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(path, forType: .string)
+                }
+            }
+        }
+    }
+
     private func refreshLaunchItems() {
+        guard !isLoading else { return }
         GlobalConsoleManager.shared.appendOutput("Refreshing launch services...\n", source: CurrentPage.services.title)
         isLoading = true
+        selectedService = nil
 
         Task {
             let items = await loadLaunchItems()
 
             await MainActor.run {
-                self.launchItems = items.sorted { first, second in
-                    return first.label.localizedCaseInsensitiveCompare(second.label) == .orderedAscending
-                }
+                self.launchItems = items
                 self.lastRefreshDate = Date()
                 self.isLoading = false
                 GlobalConsoleManager.shared.appendOutput("✓ Loaded \(items.count) launch services\n", source: CurrentPage.services.title)
@@ -693,252 +609,132 @@ struct DaemonView: View {
     }
 }
 
-struct LaunchItemRowView: View {
-    @Environment(\.colorScheme) var colorScheme
+private extension LaunchItem {
+    var processNumber: Int { pid.flatMap { Int($0) } ?? 0 }
+    var typeTitle: String { String(localized: String.LocalizationValue(type.rawValue)) }
+    var isLoaded: Bool { status != "Not Loaded" }
+    var isRunning: Bool { Int(status) == 0 && pid != nil && pid != "-" && pid != "" }
+
+    var statusTitle: String {
+        if !isLoaded { return String(localized: "Not Loaded") }
+        guard let code = Int(status) else { return status.capitalized }
+        if code != 0 { return String(localized: "Error (Exit \(code))") }
+        return isRunning ? String(localized: "Running") : String(localized: "Loaded")
+    }
+
+    var statusSymbol: String {
+        if !isLoaded { return "minus.circle" }
+        if statusIsError { return "exclamationmark.triangle" }
+        return isRunning ? "play.circle.fill" : "checkmark.circle"
+    }
+
+    var statusColor: Color {
+        if !isLoaded { return .secondary }
+        if statusIsError { return .red }
+        return isRunning ? .green : .accentColor
+    }
+
+    private var statusIsError: Bool {
+        status.localizedCaseInsensitiveContains("error") || (Int(status) ?? 0) != 0
+    }
+
+    var plistPath: String? { path.isEmpty || path == "Not found" ? nil : path }
+    var revealPath: String? { bundlePath ?? plistPath ?? embeddedPlistPaths.first }
+
+    func reveal(_ file: String) {
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: file)])
+    }
+}
+
+private struct ServiceLocation: View {
     let item: LaunchItem
+
+    var body: some View {
+        if let target = item.revealPath {
+            Menu {
+                if let bundle = item.bundlePath {
+                    Button("Bundle: \(bundle)") { item.reveal(bundle) }
+                }
+                if let plist = item.plistPath {
+                    Button("Plist: \(plist)") { item.reveal(plist) }
+                }
+                ForEach(Array(item.embeddedPlistPaths.enumerated()), id: \.offset) { _, path in
+                    Button("Also in: \(path)") { item.reveal(path) }
+                }
+            } label: {
+                Text(verbatim: (target as NSString).lastPathComponent)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            .menuStyle(.borderlessButton)
+            .accessibilityLabel("Show in Finder")
+            .accessibilityValue(Text(verbatim: target))
+            .help(Text(verbatim: target))
+        } else {
+            Text("Not Found").foregroundStyle(ThemeColors.metadataLabel)
+        }
+    }
+}
+
+private struct ServiceActions: View {
+    let item: LaunchItem
+    let compact: Bool
     let onUpdate: () -> Void
     @State private var isPerformingAction = false
-    
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            
-            HStack(alignment: .top, spacing: 12) {
-                
-                // Type icon and status indicator
-                VStack(spacing: 4) {
-                    ZStack {
-                        Circle()
-                            .fill(typeColor.opacity(0.2))
-                            .frame(width: 32, height: 32)
-                        
-                        Image(systemName: item.type.systemImage)
-                            .font(.system(size: 14, weight: .medium))
-                            .foregroundStyle(typeColor)
-                    }
-                    
-                    Circle()
-                        .fill(statusColor)
-                        .frame(width: 8, height: 8)
-                }
-                
-                // Main content
-                VStack(alignment: .leading, spacing: 6) {
-                    
-                    // Service name and type
-                    HStack(alignment: .center) {
-                        Text(item.label)
-                            .font(.headline)
-                            .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-                            .lineLimit(1)
-                        
-
-                        Text(item.type.rawValue)
-                            .font(.caption)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(typeColor.opacity(0.2))
-                            .foregroundStyle(typeColor)
-                            .cornerRadius(4)
-
-                        Spacer()
-
-                    }
-                    
-                    // Status and PID
-                    HStack {
-                        HStack(spacing: 4) {
-                            Text("Status:")
-                                .font(.caption)
-                                .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                            
-                            Text(friendlyStatus(for: item))
-                                .font(.caption)
-                                .foregroundStyle(statusColor)
-                        }
-                        
-                        if let pid = item.pid {
-                            Text(verbatim: "•")
-                                .font(.caption)
-                                .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                            
-                            Text("PID: \(pid)")
-                                .font(.caption)
-                                .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                        }
-                        
-                        Spacer()
-                    }
-                    
-                    // Path information
-                    if !item.path.isEmpty && item.path != "Not found" {
-                        HStack(alignment: .center, spacing: 8) {
-                            
-                            Button {
-                                if let bundlePath = item.bundlePath {
-                                    NSWorkspace.shared.open(URL(fileURLWithPath: bundlePath))
-                                } else {
-                                    let path = URL(fileURLWithPath: item.path)
-                                    NSWorkspace.shared.selectFile(path.path, inFileViewerRootedAtPath: path.deletingLastPathComponent().path)
-                                }
-                            } label: {
-                                Image(systemName: "folder")
-                            }
-                            .buttonStyle(.plain)
-                            .foregroundStyle(ThemeColors.shared(for: colorScheme).accent)
-                            .help("Open in Finder")
-                            
-                            VStack(alignment: .leading, spacing: 2) {
-                                if let bundlePath = item.bundlePath {
-                                    Text("Bundle: \(bundlePath)")
-                                        .font(.caption)
-                                        .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                                        .lineLimit(1)
-                                        .truncationMode(.middle)
-                                }
-                                
-                                Text("Plist: \(item.path)")
-                                    .font(.caption)
-                                    .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                                
-                                // Show additional embedded plist locations if they exist
-                                if !item.embeddedPlistPaths.isEmpty {
-                                    ForEach(Array(item.embeddedPlistPaths.enumerated()), id: \.offset) { index, embeddedPath in
-                                        HStack {
-                                            Image(systemName: "doc.badge.plus")
-                                                .font(.caption2)
-                                                .foregroundStyle(.orange)
-                                            Text("Also in: \(embeddedPath)")
-                                                .font(.caption2)
-                                                .foregroundStyle(.orange)
-                                                .lineLimit(1)
-                                                .truncationMode(.middle)
-                                        }
-                                    }
-                                }
-                            }
-                            
-                            Spacer()
-                        }
-                    }
-                }
-                
-                // Action buttons
-                VStack(spacing: 6) {
-                    
-                    HStack(spacing: 6) {
-                        
-                        if isLoaded {
-                            Button("Stop") {
-                                performLaunchctlAction("unload", showConfirmation: true)
-                            }
-                            .buttonStyle(.borderless)
-                            .controlSize(.mini)
-                            .foregroundStyle(.orange)
-                            .disabled(isPerformingAction)
-                            .help("Unload the service")
-                            
-                            Button("Restart") {
-                                performLaunchctlAction("kickstart", showConfirmation: false)
-                            }
-                            .buttonStyle(.borderless)
-                            .controlSize(.mini)
-                            .foregroundStyle(.blue)
-                            .disabled(isPerformingAction)
-                            .help("Restart the service")
-                            
-                        } else {
-                            Button("Start") {
-                                performLaunchctlAction("load", showConfirmation: false)
-                            }
-                            .buttonStyle(.borderless)
-                            .controlSize(.mini)
-                            .foregroundStyle(.green)
-                            .disabled(isPerformingAction)
-                            .help("Load the service")
-                        }
-                        
-                        Button("Remove") {
-                            performLaunchctlAction("remove", showConfirmation: true)
-                        }
-                        .buttonStyle(.borderless)
-                        .controlSize(.mini)
-                        .foregroundStyle(.red)
-                        .disabled(isPerformingAction)
-                        .help("Remove the service registration")
-                    }
-                    
-                    if isPerformingAction {
-                        ProgressView()
-                            .scaleEffect(0.7)
-                    }
-                }
-            }
-        }
-        .padding()
-        .background(ThemeColors.shared(for: colorScheme).secondaryBG.clipShape(RoundedRectangle(cornerRadius: 8)))
-    }
-    
-    private var isLoaded: Bool {
-        // Simple logic: if status is "Not Loaded", it's not loaded
-        // If it has any other status, it was found in launchctl list and is loaded
-        return item.status != "Not Loaded"
-    }
-
-    private var statusColor: Color {
-        if item.status.lowercased().contains("error") || (item.status != "Not Loaded" && item.status != "0" && Int(item.status) != nil && Int(item.status)! != 0) {
-            return .red
-        } else if item.pid != nil && item.pid != "-" && !item.pid!.isEmpty {
-            return .green  // Actually running (has PID)
-        } else if isLoaded {
-            return .blue   // Loaded but not running
+        if isPerformingAction {
+            ProgressView().controlSize(.small)
+        } else if compact {
+            actionMenu
         } else {
-            return .orange // Not loaded
-        }
-    }
-
-    private var typeColor: Color {
-        switch item.type {
-        case .agent: return .blue
-        case .daemon: return .purple
-        case .service: return .teal
-        }
-    }
-    
-    private func friendlyStatus(for item: LaunchItem) -> String {
-        // Handle our custom "Not Loaded" status first
-        if item.status == "Not Loaded" {
-            return "Not Loaded"
-        }
-
-        // Check if it's a numeric status code
-        if let statusCode = Int(item.status) {
-            switch statusCode {
-            case 0:
-                // If it has a PID, it's running, otherwise it's just loaded but not active
-                if item.pid != nil && item.pid != "-" && !item.pid!.isEmpty {
-                    return "Running"
-                } else {
-                    return "Loaded"
+            // A user-resized column or longer translation can still need a menu.
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 6) {
+                    stateActions
+                    removeAction
                 }
-            case -1:
-                return "Error (Exit -1)"
-            case -2:
-                return "Error (Exit -2)"
-            case -3:
-                return "Error (Exit -3)"
-            default:
-                if statusCode > 0 {
-                    return "Error (Exit \(statusCode))"
-                } else {
-                    return "Error (\(statusCode))"
-                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .fixedSize(horizontal: true, vertical: false)
+                actionMenu
             }
         }
+    }
 
-        // Handle text status (shouldn't happen with new logic, but just in case)
-        return item.status.capitalized
+    private var actionMenu: some View {
+        Menu {
+            stateActions
+            Divider()
+            removeAction
+        } label: {
+            Label("Actions", systemImage: "ellipsis.circle")
+                .labelStyle(.iconOnly)
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .accessibilityLabel("Actions")
+        .accessibilityValue(Text(verbatim: item.label))
+        .help("Actions")
+    }
+
+    @ViewBuilder private var stateActions: some View {
+        if item.isLoaded {
+            Button("Stop") { performLaunchctlAction("unload", showConfirmation: true) }
+                .help("Unload the service")
+            Button("Restart") { performLaunchctlAction("kickstart", showConfirmation: false) }
+                .help("Restart the service")
+        } else {
+            Button("Start") { performLaunchctlAction("load", showConfirmation: false) }
+                .help("Load the service")
+        }
+    }
+
+    private var removeAction: some View {
+        Button("Remove", role: .destructive) {
+            performLaunchctlAction("remove", showConfirmation: true)
+        }
+        .help("Remove the service registration")
     }
 
     private func performLaunchctlAction(_ action: String, showConfirmation: Bool) {
@@ -1078,4 +874,3 @@ private func runDirectShellCommand(command: String) -> (Bool, String) {
     
     return (task.terminationStatus == 0, output)
 }
-

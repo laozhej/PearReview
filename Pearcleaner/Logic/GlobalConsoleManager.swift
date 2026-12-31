@@ -1,3 +1,4 @@
+// Modified for the personal Pear Review build on 2026-12-30.
 //
 //  GlobalConsoleManager.swift
 //  Pearcleaner
@@ -13,62 +14,95 @@ struct ConsoleState: Codable {
     var isOpen: Bool
     var height: Double
 
+    static let adjustableHeights = 150.0...400.0
     static let `default` = ConsoleState(isOpen: false, height: 200)
+
+    static func clampedHeight(_ value: Double) -> Double {
+        guard value.isFinite else { return Self.default.height }
+        return min(adjustableHeights.upperBound, max(adjustableHeights.lowerBound, value.rounded()))
+    }
 }
 
-/// Global console manager for streaming operation output across all app pages
-/// Provides thread-safe console output with source tagging
-class GlobalConsoleManager: ObservableObject {
+/// Only the console view observes log output. Closing the console keeps the
+/// latest 300 lines available without invalidating the window for every write.
+final class ConsoleLog: ObservableObject {
+    @MainActor @Published private(set) var revision: UInt = 0
+    @MainActor private var storage = ""
+    @MainActor private var skippedBytes = 0
+    @MainActor private var breaks = 0
+    @MainActor private(set) var hasEarlierLines = false
+
+    @MainActor var output: String {
+        if skippedBytes == 0 { return storage }
+        return String(decoding: storage.utf8.dropFirst(skippedBytes), as: UTF8.self)
+    }
+
+    @MainActor var lineCount: Int {
+        breaks + (storage.isEmpty || storage.utf8.last == 10 ? 0 : 1)
+    }
+
+    @MainActor func append(_ text: String, source: String?, visible: Bool) {
+        guard !text.isEmpty else { return }
+        if let source, !source.isEmpty, storage.isEmpty || storage.utf8.last == 10 {
+            storage.append("[\(source)] ")
+        }
+        storage.append(text)
+        for byte in text.utf8 where byte == 10 { breaks += 1 }
+        if visible {
+            revision &+= 1
+        } else {
+            keepRecentLines()
+        }
+    }
+
+    @MainActor func keepRecentLines() {
+        let excess = lineCount - 300
+        guard excess > 0 else { return }
+        var bytes = storage.utf8.dropFirst(skippedBytes)
+        for _ in 0..<excess {
+            guard let newline = bytes.firstIndex(of: 10) else { break }
+            bytes = bytes[bytes.index(after: newline)...]
+            breaks -= 1
+        }
+        hasEarlierLines = true
+        skippedBytes = storage.utf8.count - bytes.count
+        // Reclaim a discarded prefix in batches rather than copying the
+        // entire tail each time a line scrolls off the hidden console.
+        if skippedBytes >= 64 * 1024 { compact() }
+    }
+
+    @MainActor func compact() {
+        guard skippedBytes > 0 else { return }
+        storage = output
+        skippedBytes = 0
+    }
+
+    @MainActor func clear() {
+        storage = ""
+        skippedBytes = 0
+        breaks = 0
+        hasEarlierLines = false
+        revision &+= 1
+    }
+}
+
+final class GlobalConsoleManager: ObservableObject {
     static let shared = GlobalConsoleManager()
+    let log = ConsoleLog()
 
-    /// Console output visible to all views
-    @MainActor @Published var consoleOutput: String = ""
-
-    /// Tracks if any operation is currently running
-    @MainActor @Published var isOperationRunning: Bool = false
-
-    /// Console visibility state (synchronized across all views)
-    @MainActor @Published var showConsole: Bool = false
-
-    /// Console height (synchronized across all views)
+    @MainActor @Published var isOperationRunning = false
+    @MainActor @Published var showConsole = false {
+        didSet {
+            if showConsole { log.compact() } else { log.keepRecentLines() }
+        }
+    }
     @MainActor @Published var consoleHeight: Double = 200
 
     private init() {}
 
-    /// Append text to console output with optional source tag
-    /// - Parameters:
-    ///   - text: Text to append
-    ///   - source: Source identifier (e.g., "Homebrew", "PKG", "Daemon")
-    @MainActor
-    func appendOutput(_ text: String, source: String? = nil) {
-        let taggedText: String
-        if let source = source, !source.isEmpty {
-            // Only add tag if it's the start of a new line or console is empty
-            if consoleOutput.isEmpty || consoleOutput.hasSuffix("\n") {
-                taggedText = "[\(source)] \(text)"
-            } else {
-                taggedText = text
-            }
-        } else {
-            taggedText = text
-        }
-
-        consoleOutput += taggedText
+    @MainActor func appendOutput(_ text: String, source: String? = nil) {
+        log.append(text, source: source, visible: showConsole)
     }
 
-    /// Clear all console output
-    @MainActor
-    func clearOutput() {
-        consoleOutput = ""
-    }
-
-    /// Trim console to specified number of lines to prevent memory bloat
-    /// - Parameter maxLines: Maximum number of lines to keep (default 300)
-    @MainActor
-    func trimOutput(toLines maxLines: Int = 300) {
-        let lines = consoleOutput.components(separatedBy: "\n")
-        if lines.count > maxLines {
-            consoleOutput = lines.suffix(maxLines).joined(separator: "\n")
-        }
-    }
+    @MainActor func clearOutput() { log.clear() }
 }

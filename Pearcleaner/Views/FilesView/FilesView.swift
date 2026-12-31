@@ -1,3 +1,6 @@
+// Modified for the personal Pear Review build on 2026-12-30.
+// Modified for the personal Pear Review build: macOS 27 compatibility.
+// Revised the review inspector and window controls on 2026-12-29.
 //
 //  FilesView.swift
 //  Pearcleaner
@@ -8,6 +11,189 @@
 import AlinFoundation
 import Foundation
 import SwiftUI
+
+private struct FileScanProgressView: View {
+    let scan: FileScanPreview
+    let app: AppInfo
+    let cancel: () -> Void
+
+    private var status: LocalizedStringKey {
+        switch scan.stage {
+        case .directories: return "Scanning..."
+        case .spotlight: return "Searching Spotlight…"
+        case .sizes: return "Calculating file sizes…"
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 12) {
+            HStack(spacing: 10) {
+                ProgressView().controlSize(.small)
+                Text(status)
+                Spacer()
+                Button("Cancel", action: cancel)
+                    .keyboardShortcut(.cancelAction)
+            }
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    ForEach(scan.paths, id: \.self) { url in
+                        HStack(spacing: 12) {
+                            if url.path == app.path.path, let icon = app.appIcon {
+                                Image(nsImage: icon).resizable().frame(width: 30, height: 30)
+                            } else {
+                                Image(systemName: url.hasDirectoryPath ? "folder" : "doc")
+                                    .font(.title2)
+                                    .frame(width: 30)
+                                    .foregroundStyle(.secondary)
+                            }
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(verbatim: url.lastPathComponent).font(.title3)
+                                Text(verbatim: (url.path as NSString).abbreviatingWithTildeInPath)
+                                    .font(.callout)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .help(url.path)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.vertical, 10)
+                        Divider()
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 8)
+    }
+}
+
+private struct CompactScanWarnings: EnvironmentKey {
+    static let defaultValue = false
+}
+
+extension EnvironmentValues {
+    var compactScanWarnings: Bool {
+        get { self[CompactScanWarnings.self] }
+        set { self[CompactScanWarnings.self] = newValue }
+    }
+}
+
+struct FileScanWarning: View {
+    private let summary: ScanIssueSummary
+    private let message: LocalizedStringKey?
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.compactScanWarnings) private var compact
+    // Changing the available height must never open a popover on its own.
+    @State private var expandedInline = false
+    @State private var showPopover = false
+
+    init(problems: [FileScanIssue], message: LocalizedStringKey? = nil) {
+        summary = ScanIssueSummary(problems)
+        self.message = message
+    }
+
+    private var warningLabel: some View {
+        Label {
+            if let message {
+                if summary.onlySizesUnavailable {
+                    Text(verbatim: summary.headline)
+                } else {
+                    Text("\(Text(message)) · \(summary.headline)")
+                }
+            } else {
+                Text(verbatim: summary.reviewMessage)
+            }
+        } icon: {
+            Image(systemName: "exclamationmark.triangle")
+        }
+        .multilineTextAlignment(.leading)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    var body: some View {
+        Group {
+            if compact {
+                Button { showPopover.toggle() } label: {
+                    HStack(spacing: 6) {
+                        warningLabel
+                        Image(systemName: "info.circle").accessibilityHidden(true)
+                    }
+                }
+                .buttonStyle(.plain)
+                .help("Show Details")
+                .popover(isPresented: $showPopover) {
+                    issueList.frame(width: 390, height: 210).padding()
+                        .modifier(PopoverKeyboardFocus())
+                }
+                .onDisappear { showPopover = false }
+            } else {
+                DisclosureGroup(isExpanded: $expandedInline) {
+                    issueList.frame(maxHeight: 160)
+                } label: {
+                    warningLabel
+                }
+            }
+        }
+        .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
+    }
+
+    private var issueList: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 8) {
+                    ForEach(summary.sections) { section in
+                        if summary.sections.count == 1 {
+                            if section.kind == .timedOut || section.kind == .notStarted {
+                                Text(verbatim: section.kind.displayName)
+                            }
+                            paths(in: section)
+                        } else {
+                            DisclosureGroup("\(section.kind.displayName) (\(section.issues.count))") {
+                                paths(in: section)
+                            }
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            // Keep this reachable even when dozens of paths fill the list.
+            if summary.hasDeniedAccess {
+                Button("Open Privacy Settings") {
+                    if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security") {
+                        NSWorkspace.shared.open(url)
+                    }
+                }
+                .fixedSize()
+            }
+        }
+    }
+
+    private func paths(in section: ScanIssueSummary.Section) -> some View {
+        let reason = section.commonReason
+        let showReason = reason == nil && (section.kind == .permission || section.kind == .other)
+        return LazyVStack(alignment: .leading, spacing: 6) {
+            if let reason {
+                Text(verbatim: reason)
+            }
+            if !section.containerMetadata.isEmpty {
+                DisclosureGroup("Unverified container owners (\(section.containerMetadata.count))") {
+                    issuePaths(section.containerMetadata, showReason: showReason)
+                }
+            }
+            issuePaths(section.remaining, showReason: showReason)
+        }
+        .textSelection(.enabled)
+    }
+    private func issuePaths(_ issues: [FileScanIssue], showReason: Bool) -> some View {
+        ForEach(issues) { issue in
+            Text(verbatim: showReason && !issue.reason.isEmpty
+                 ? "\(issue.path)\n\(issue.reason)" : issue.path)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+}
 
 struct FilesView: View {
     @EnvironmentObject var appState: AppState
@@ -26,72 +212,77 @@ struct FilesView: View {
     @AppStorage("settings.interface.details") private var detailsEnabled: Bool = true
     @AppStorage("settings.general.oneshot") private var oneShotMode: Bool = false
     @AppStorage("settings.interface.scrollIndicators") private var scrollIndicators: Bool = false
-    @AppStorage("settings.files.showSidebarOnLoad") private var showSidebarOnLoad: Bool = false
     @State private var showAlert = false
     @Environment(\.colorScheme) var colorScheme
     @State private var sortedFiles: [URL] = []
-    @State private var infoSidebar: Bool = false
+    @State private var fileSearch = ""
+    @State private var collapsedCategories = Set<FileCategory>()
+    @State private var collapsedMatches = Set<FileCategory>()
+
+    // Both the action bar and the final authorization check read this state.
+    private var collapsed: Binding<Set<FileCategory>> {
+        fileSearch.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? $collapsedCategories : $collapsedMatches
+    }
+
+    private var foldedSelection: Set<URL> {
+        guard viewMode == .categorized, !collapsed.wrappedValue.isEmpty else { return [] }
+        let hidden = collapsed.wrappedValue
+        let bundle = appState.appInfo.targetBundle
+        return appState.selectedItems.filter { hidden.contains(categorizeFile($0, bundle: bundle)) }
+    }
+
+    @State private var moveIssue: FileMoveIssue?
+    @Binding var infoSidebar: Bool
     @AppStorage("settings.general.searchSensitivity") private var globalSensitivityLevel: SearchSensitivityLevel = .strict
-    @ObservedObject private var consoleManager = GlobalConsoleManager.shared
     @State private var permissionsSheetWindow: NSWindow?
+
+    @ViewBuilder private var scanWarningActions: some View {
+        FileScanWarning(problems: appState.fileScanIssues)
+        if appState.fileScanIssues.contains(where: { $0.kind == .timedOut || $0.kind == .notStarted }) {
+            Button("Retry with longer wait") {
+                showAppInFiles(appInfo: appState.appInfo, appState: appState,
+                               locations: locations, waitForSlowLocations: true)
+            }
+            .disabled(appState.isMovingToTrash)
+        }
+    }
 
     var body: some View {
 
-        var totalSelectedSize: String {
-            var total: Int64 = 0
-            for url in appState.selectedItems {
-                let size = appState.appInfo.fileSize[url] ?? 0
-                total += size
-            }
-            return formatByte(size: total).human
-        }
-
-        let displaySizeTotal = formatByte(size: appState.appInfo.totalSize).human
-
         VStack(alignment: .center) {
-            if appState.showProgress {
-                VStack {
-                    Spacer()
-
-                    ProgressView()
-//                    ProgressStepView(currentStep: appState.progressStep)
-
-                    Spacer()
+            if !appState.fileScanIssues.isEmpty {
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .top) { scanWarningActions }
+                    VStack(alignment: .leading, spacing: 6) { scanWarningActions }
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .ignoresSafeArea(.all)
-//                .transition(.opacity)
-//                .animation(.none, value: appState.showProgress)
-            } else {
-
-                ZStack {
-
-                    FileListView(
-                        sortedFiles: $sortedFiles,
-                        infoSidebar: $infoSidebar,
-                        selectedSort: $selectedSort,
-                        viewMode: $viewMode,
-                        locations: locations,
-                        windowController: windowController,
-                        handleUninstallAction: handleUninstallAction,
-                        displaySizeTotal: displaySizeTotal,
-                        totalSelectedSize: totalSelectedSize,
-                        updateSortedFiles: updateSortedFiles,
-                        removeSingleZombieAssociation: removeSingleZombieAssociation,
-                        removePath: removePath
-                    )
-
-                    SidebarView(infoSidebar: $infoSidebar, displaySizeTotal: displaySizeTotal)
-                        .padding([.trailing, .bottom], 20)
-
-                }
-                .animation(
-                    animationEnabled ? .spring(response: 0.35, dampingFraction: 0.8) : .none,
-                    value: infoSidebar)
-
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 20)
+                .padding(.top, 12)
             }
-
+            if let scan = appState.fileScan {
+                FileScanProgressView(scan: scan, app: appState.appInfo) {
+                    guard appState.fileScan?.request === scan.request else { return }
+                    appState.currentView = .empty
+                }
+            } else {
+                FileListView(
+                    collapsed: collapsed,
+                    foldedSelection: foldedSelection,
+                    searchText: $fileSearch,
+                    sortedFiles: sortedFiles,
+                    viewMode: viewMode,
+                    locations: locations,
+                    windowController: windowController,
+                    moveIssue: moveIssue,
+                    refreshFiles: refreshFiles,
+                    handleUninstallAction: handleUninstallAction,
+                    removeSingleZombieAssociation: removeSingleZombieAssociation,
+                    removePath: removePath
+                )
+            }
         }
+        .frame(minWidth: 320)
         .sheet(
             isPresented: $showAlert,
             content: {
@@ -119,402 +310,280 @@ struct FilesView: View {
                 .background(GlassEffect(material: .hudWindow, blendingMode: .behindWindow))
             }
         )
+        .onChange(of: fileSearch) { _ in collapsedMatches.removeAll() }
+        .onChange(of: appState.appInfo.fileSize) { _ in updateSortedFiles() }
+        .onChange(of: fsm.fileFolderPathsApps) { _ in refreshForSettings() }
+        .onChange(of: fsm.folderPaths) { _ in refreshForSettings() }
+        .onChange(of: appState.fileScan?.request) { request in
+            if request != nil {
+                fileSearch = ""
+                collapsedCategories.removeAll()
+                collapsedMatches.removeAll()
+                moveIssue = nil
+            }
+        }
         .onAppear {
+            updateSortedFiles()
             if !warning {
                 showAlert = true
-            }
-            if showSidebarOnLoad {
-                infoSidebar = true
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("FileSearchViewShouldRefresh"))) { _ in
             // Refresh current app's files
-            if !appState.appInfo.bundleIdentifier.isEmpty {
+            if !appState.isMovingToTrash && !appState.appInfo.bundleIdentifier.isEmpty {
                 let currentAppInfo = appState.appInfo
                 showAppInFiles(appInfo: currentAppInfo, appState: appState, locations: locations)
             }
         }
-        .toolbarBackground(.hidden, for: .windowToolbar)
+        .onChange(of: selectedSort) { _ in updateSortedFiles() }
         .toolbar {
-
-            ToolbarItem { Spacer() }
-
-            TahoeToolbarItem(isGroup: true) {
-                Button {
-                    withAnimation(.spring(response: 0.4, dampingFraction: 0.8)) {
-                        consoleManager.showConsole.toggle()
-                    }
-                } label: {
-                    Label("Console", systemImage: consoleManager.showConsole ? "terminal.fill" : "terminal")
+            ToolbarItemGroup(placement: .primaryAction) {
+                ReviewOptionsMenu(mode: $viewMode, sort: $selectedSort, canExport: canExportReport) {
+                    let app = appState.appInfo
+                    guard canExportReport, let sensitivity = app.reviewSensitivity else { return nil }
+                    return .application(app, sensitivity: sensitivity, paths: Array(app.fileSize.keys),
+                                        reviewed: app.reviewedFiles, reasons: app.reviewReasons,
+                                        issues: appState.fileScanIssues, source: .window,
+                                        sizes: ReportSizes(app.fileSize, unknown: app.unknownSizes))
                 }
-                .help("Toggle console output")
-
-                Button {
-                    showPermissionsSheet()
-                } label: {
+                Button(action: showPermissionsSheet) {
                     Label("Permissions", systemImage: "lock.shield")
                 }
                 .help("View TCC permissions for this app")
-
-                Button {
-                    viewMode = viewMode == .simple ? .categorized : .simple
-                } label: {
-                    Label("View", systemImage: viewMode == .simple ? "list.bullet" : "checklist")
+                Button(action: refreshFiles) {
+                    Label("Refresh", systemImage: "arrow.clockwise")
                 }
-                .help(viewMode == .simple ? "Switch to categorized view" : "Switch to simple view")
-
-                Button {
-                    // Cycle through sort options
-                    let allOptions = SortOptionList.allCases
-                    if let currentIndex = allOptions.firstIndex(of: selectedSort) {
-                        let nextIndex = (currentIndex + 1) % allOptions.count
-                        selectedSort = allOptions[nextIndex]
-                        updateSortedFiles()
-                    }
-                } label: {
-                    Label(selectedSort.title, systemImage: selectedSort.systemImage)
-                }
-                .help("Sort by \(selectedSort.title). Click to cycle through options")
-
-
-                Button {
-                    GlobalConsoleManager.shared.appendOutput("Refreshing files for \(appState.appInfo.appName)...\n", source: CurrentPage.applications.title)
-                    let currentAppInfo = appState.appInfo
-                    updateOnMain {
-                        appState.selectedItems = []
-                    }
-                    withAnimation(Animation.easeInOut(duration: animationEnabled ? 0.35 : 0)) {
-                        showAppInFiles(
-                            appInfo: currentAppInfo, appState: appState,
-                            locations: locations)
-                    }
-                    GlobalConsoleManager.shared.appendOutput("✓ Refreshed files\n", source: CurrentPage.applications.title)
-                } label: {
-                    Label("Refresh", systemImage: "arrow.counterclockwise")
-                }
-
-                Button {
-                    if GlobalConsoleManager.shared.showConsole {
-                        GlobalConsoleManager.shared.showConsole.toggle()
-                    }
-                    infoSidebar.toggle()
-                } label: {
-                    Label("Info", systemImage: "sidebar.trailing")
-                }
-                .help("See app details")
+                .help("Refresh")
+                .disabled(appState.isMovingToTrash)
             }
-
-
+            WindowPanels(inspector: $infoSidebar, help: "See app details")
         }
 
     }
 
-    // Function to handle the uninstall action
-    private func handleUninstallAction() {
-        showCustomAlert(
-            enabled: confirmAlert, title: String(localized: "Warning"),
-            message: String(localized: "Are you sure you want to remove these files?"),
-            style: .warning,
-            onOk: {
-                Task {
-                    GlobalConsoleManager.shared.appendOutput("Starting deletion for \(appState.appInfo.appName)...\n", source: CurrentPage.applications.title)
-                    let selectedItemsArray = Array(appState.selectedItems)
-                    var appWasRemoved = false
-
-                    // Stop Sentinel FileWatcher momentarily to ignore .app bundle being sent to Trash
-                    sendStopNotificationFW()
-
-                    // Kill the app before proceeding
-                    await killApp(appId: appState.appInfo.bundleIdentifier)
-
-                    // Trash the files
-                    let _ = moveFilesToTrash(appState: appState, at: selectedItemsArray)
-
-                    // Always cleanup UI, regardless of whether files physically existed
-                    updateOnMain {
-                        // Remove selected items from app's file list
-                        appState.appInfo.fileSize = appState.appInfo.fileSize.filter {
-                            !selectedItemsArray.contains($0.key)
-                        }
-                        appState.appInfo.fileIcon = appState.appInfo.fileIcon.filter {
-                            !selectedItemsArray.contains($0.key)
-                        }
-                        appState.selectedItems.removeAll()
-                        updateSortedFiles()
-                    }
-
-                    // Determine if it's a full delete
-                    let appPath = appState.appInfo.path.absoluteString
-                    let appRemoved = selectedItemsArray.contains(where: {
-                        $0.absoluteString == appPath
-                    })
-
-                    // For wrapped apps, also check if the container is being deleted
-                    let containerRemoved: Bool = {
-                        if appState.appInfo.wrapped {
-                            // Get container path by going up two levels from inner app
-                            // e.g., Container.app/Wrapper/ActualApp.app -> Container.app
-                            let containerPath = appState.appInfo.path
-                                .deletingLastPathComponent()  // Remove ActualApp.app -> Container.app/Wrapper
-                                .deletingLastPathComponent()  // Remove Wrapper -> Container.app
-
-                            return selectedItemsArray.contains(where: {
-                                $0.absoluteString == containerPath.absoluteString
-                            })
-                        }
-                        return false
-                    }()
-
-                    let mainAppRemoved = !appState.appInfo.wrapped && appRemoved
-                    let wrappedAppRemoved = appState.appInfo.wrapped && (appRemoved || containerRemoved)
-
-                    let isInTrash = appState.appInfo.path.path.contains(".Trash")
-
-                    var deleteType: DeleteType
-
-                    if mainAppRemoved || wrappedAppRemoved || isInTrash {
-                        deleteType = .fullDelete
-                    } else {
-                        deleteType = .semiDelete
-                    }
-
-                    switch deleteType {
-                    case .fullDelete:
-                        // The main app bundle is deleted or is already in Trash (Sentinel delete)
-                        appWasRemoved = true
-                        // Remove the app from the app list
-                        await removeApp(appState: appState, withPath: appState.appInfo.path)
-                        GlobalConsoleManager.shared.appendOutput("✓ Completed full deletion for \(appState.appInfo.appName)\n", source: CurrentPage.applications.title)
-
-                    case .semiDelete:
-                        // Some files deleted but main app bundle remains
-                        // App remains in the list; removes only deleted items
-                        GlobalConsoleManager.shared.appendOutput("✓ Completed partial deletion for \(appState.appInfo.appName)\n", source: CurrentPage.applications.title)
-                        break
-                    }
-
-                    // Process the next app if in external mode
-                    processNextExternalApp(
-                        appWasRemoved: appWasRemoved, isInTrash: isInTrash)
-
-                    // Send Sentinel FileWatcher start notification
-                    sendStartNotificationFW()
-                }
-            })
+    private var canExportReport: Bool {
+        appState.fileScan == nil && appState.appInfo.reviewSensitivity != nil
+            && !appState.isMovingToTrash && !UndoHistoryManager.shared.isRestoring && moveIssue == nil
     }
 
-    // Helper function to process the next external app
-    private func processNextExternalApp(appWasRemoved: Bool, isInTrash: Bool) {
-        // Store the current app path before any removal
-        let currentAppPath = appState.appInfo.path
+    private func refreshFiles() {
+        guard !appState.isMovingToTrash else { return }
+        let app = appState.appInfo
+        GlobalConsoleManager.shared.appendOutput("Refreshing files for \(app.appName)...\n", source: CurrentPage.applications.title)
+        withAnimation(Animation.easeInOut(duration: animationEnabled ? 0.35 : 0)) {
+            showAppInFiles(appInfo: app, appState: appState, locations: locations)
+        }
+    }
 
-        // Check if the current app requires brew cleanup (Is brew cleanup enabled, was main app bundle removed or was main bundle in Trash)
-        if brew && (appWasRemoved || isInTrash), let caskName = appState.appInfo.cask {
-            // Set flag to show progress indicator
-            updateOnMain {
-                appState.isBrewCleanupInProgress = true
-            }
-
-            // Run Homebrew cleanup and WAIT for it to complete
-            Task {
-                do {
-                    try await HomebrewUninstaller.shared.uninstallPackage(
-                        name: caskName,
-                        cask: true,
-                        zap: true
-                    )
-                } catch {
-                    printOS("Homebrew cleanup failed for \(caskName): \(error.localizedDescription)")
-                }
-
-                // Remove the CURRENT app from the queue (not necessarily the first)
-                await MainActor.run {
-                    if let index = appState.externalPaths.firstIndex(of: currentAppPath) {
-                        appState.externalPaths.remove(at: index)
-                    }
-                }
-
-                // Process remaining apps (transitions UI state)
-                await processRemainingApps(appWasRemoved: appWasRemoved)
-
-                // Clear progress flag AFTER UI has transitioned
-                await MainActor.run {
-                    appState.isBrewCleanupInProgress = false
-                }
-            }
+    // A Homebrew uninstaller can affect items outside the file review. Keep
+    // it separate from the default file-only action, even with alerts off.
+    private func confirmRemoval(app: AppInfo, targets: Set<URL>, proceed: @escaping (ReviewedCask?) -> Void) {
+        let size = app.displaySize(of: targets)
+        let message = String(localized: "Move the selected files (\(size)) to Trash?")
+        guard let cask = ReviewedCask(enabled: brew, name: app.cask, app: app.path,
+                                     wrapped: app.wrapped, targets: targets) else {
+            showCustomAlert(enabled: confirmAlert, title: app.appName, message: message,
+                            okText: String(localized: "Move to Trash"), style: .warning, onOk: { proceed(nil) })
             return
         }
-
-        // Remove the CURRENT app from the queue (not necessarily the first)
-        if let index = appState.externalPaths.firstIndex(of: currentAppPath) {
-            appState.externalPaths.remove(at: index)
-        }
-
-        // Continue processing remaining apps
-        Task {
-            await processRemainingApps(appWasRemoved: appWasRemoved)
-        }
-    }
-
-    // Helper function to process remaining apps after current app is done
-    private func processRemainingApps(appWasRemoved: Bool) async {
-        // Check if there are more paths to process
-        if !appState.externalPaths.isEmpty {
-            // Get the next path
-            if let nextPath = appState.externalPaths.first {
-                // Load the next app's info
-                if let nextApp = AppInfoFetcher.getAppInfo(atPath: nextPath) {
-                    updateOnMain {
-                        appState.appInfo = nextApp
-                    }
-                    showAppInFiles(appInfo: nextApp, appState: appState, locations: locations)
-                }
-            }
-        } else {
-            // All external apps processed
-            if appWasRemoved {
-                updateOnMain {
-                    appState.appInfo = .empty
-                    withAnimation(Animation.easeInOut(duration: animationEnabled ? 0.35 : 0)) {
-                        appState.currentView = .empty
-                    }
-                }
-            }
-
-            // Handle oneshot mode termination (only when launched externally for a single app)
-            if oneShotMode && appState.externalMode && !appState.multiMode {
-                updateOnMain {
-                    NSApp.terminate(nil)
-                }
-            }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = app.appName
+        let scope = String(localized: "Uninstalling the Homebrew cask “\(cask.token)” can remove other files. Undo only restores the selected files.")
+        alert.informativeText = message + "\n\n" + scope
+        alert.addButton(withTitle: String(localized: "Move Files Only"))
+        alert.addButton(withTitle: String(localized: "Move and Uninstall Cask"))
+        alert.addButton(withTitle: String(localized: "Cancel")).keyEquivalent = "\u{1b}"
+        switch alert.runModal() {
+        case .alertFirstButtonReturn: proceed(nil)
+        case .alertSecondButtonReturn: proceed(cask)
+        default: break
         }
     }
 
-    // Function to remove a path from externalPaths and update appInfo if necessary
+    // Capture exactly the reviewed paths. A refresh of the same app also
+    // invalidates a pending confirmation, even if its selections happen to match.
+    private func handleUninstallAction(_ targets: Set<URL>) {
+        let app = appState.appInfo
+        let reviewID = appState.fileReviewID
+        let page = appState.currentPage
+        func stillReviewing() -> Bool {
+            appState.currentPage == page && appState.currentView == .files && appState.fileScan == nil
+                && appState.fileReviewID == reviewID && appState.appInfo.id == app.id
+                && app.reviewAppRoots == fsm.folderPaths && app.reviewExclusions == fsm.fileFolderPathsApps
+                && targets.allSatisfy { app.reviewedFiles[$0]?.locked == false }
+                && FileReviewSelection.permits(targets, files: Array(appState.appInfo.fileSize.keys),
+                                               query: fileSearch, selected: appState.selectedItems,
+                                               names: appState.appInfo.fileDisplayNames, folded: foldedSelection)
+        }
+        guard !appState.isMovingToTrash, !UndoHistoryManager.shared.isRestoring, stillReviewing() else { return }
+        confirmRemoval(app: app, targets: targets) { cask in
+            Task { @MainActor in
+                guard cask == nil || brew, !appState.isMovingToTrash, !UndoHistoryManager.shared.isRestoring, stillReviewing() else { return }
+                moveIssue = nil
+                appState.trashError = false
+                appState.isMovingToTrash = true
+                defer { appState.isMovingToTrash = false }
+                let unchanged = await Task.detached(priority: .userInitiated) {
+                    let index = InstalledAppIndex.discover(in: app.reviewAppRoots, includeSigning: false)
+                    return app.reviewOwner?.matches(index) == true
+                }.value
+                guard stillReviewing() else { return }
+                guard unchanged else {
+                    moveIssue = FileMoveIssue(message: String(localized: "Files or app ownership changed. Refresh before removing them."),
+                                              paths: [app.path])
+                    return
+                }
+                let changed = await Task.detached(priority: .userInitiated) {
+                    targets.filter { path in
+                        guard let expected = app.reviewedFiles[path] else { return true }
+                        return FileReviewIdentity(path) != expected
+                    }.sorted { $0.path < $1.path }
+                }.value
+                guard stillReviewing() else { return }
+                guard changed.isEmpty else {
+                    moveIssue = FileMoveIssue(message: String(localized: "Files changed since the scan. Refresh before removing them."),
+                                              paths: changed)
+                    GlobalConsoleManager.shared.appendOutput("The file list changed. Refresh before retrying.\n",
+                                                             source: CurrentPage.applications.title)
+                    return
+                }
+
+                sendStopNotificationFW()
+                defer { sendStartNotificationFW() }
+                await killApp(appId: app.bundleIdentifier)
+                guard stillReviewing() else { return }
+                let moved = await FileManagerUndo.shared.moveReviewedFiles(
+                    targets, reviewed: app.reviewedFiles, appName: app.appName, stillReviewing: stillReviewing)
+                let inTrash = app.path.pathComponents.contains(".Trash")
+                let wrapper = app.path.deletingLastPathComponent().deletingLastPathComponent()
+                let appRemoved = moved.contains { path in
+                    path.path == app.path.path || (app.wrapped && path.path == wrapper.path)
+                }
+
+                // Never apply an old request's UI changes to another app.
+                if appRemoved { await removeApp(appState: appState, withPath: app.path) }
+                guard stillReviewing() else { return }
+                if !moved.isEmpty {
+                    var remaining = appState.appInfo
+                    remaining.reviewSensitivity = nil
+                    for path in moved {
+                        remaining.fileSize.removeValue(forKey: path)
+                        remaining.fileIcon.removeValue(forKey: path)
+                        remaining.fileDisplayNames.removeValue(forKey: path)
+                        remaining.reviewedFiles.removeValue(forKey: path)
+                        remaining.reviewReasons.removeValue(forKey: path)
+                        remaining.unknownSizes.remove(path)
+                    }
+                    appState.appInfo = remaining
+                    appState.selectedItems.subtract(moved)
+                }
+                guard moved == targets else {
+                    moveIssue = FileMoveIssue(
+                        message: String(localized: "Couldn’t move all items to Trash. Refresh to check the list."),
+                        paths: targets.subtracting(moved).sorted { $0.path < $1.path })
+                    GlobalConsoleManager.shared.appendOutput(
+                        "Moved \(moved.count) of \(targets.count) items for \(app.appName). Review remaining paths.\n",
+                        source: CurrentPage.applications.title)
+                    return
+                }
+                GlobalConsoleManager.shared.appendOutput("Moved \(moved.count) items for \(app.appName) to Trash.\n",
+                                                         source: CurrentPage.applications.title)
+                if let cask, brew, cask.canRun(targets: targets, moved: moved) {
+                    appState.isBrewCleanupInProgress = true
+                    defer { appState.isBrewCleanupInProgress = false }
+                    do {
+                        try await HomebrewController.shared.uninstallReviewedCask(cask)
+                    } catch {
+                        GlobalConsoleManager.shared.appendOutput(
+                            "Homebrew (\(cask.token)): \(error.localizedDescription)\n", source: CurrentPage.homebrew.title)
+                        showCustomAlert(
+                            title: String(localized: "Homebrew couldn’t uninstall “\(cask.token)”."),
+                            message: String(localized: "The selected files are in the Trash. Check Homebrew before retrying."),
+                            style: .warning)
+                    }
+                }
+                guard appState.fileReviewID == reviewID else { return }
+                if let index = appState.externalPaths.firstIndex(of: app.path) {
+                    appState.externalPaths.remove(at: index)
+                }
+                await processRemainingApps(appWasRemoved: appRemoved || inTrash, reviewID: reviewID)
+            }
+        }
+    }
+
+    @MainActor
+    private func processRemainingApps(appWasRemoved: Bool, reviewID: UUID) async {
+        guard appState.fileReviewID == reviewID, appState.fileScan == nil, appState.currentView == .files else { return }
+        if let nextApp = nextExternalApp() {
+            showAppInFiles(appInfo: nextApp, appState: appState, locations: locations)
+            return
+        }
+        if appWasRemoved {
+            closeAppReview()
+        }
+        if oneShotMode && appState.externalMode && !appState.multiMode {
+            NSApp.terminate(nil)
+        }
+    }
+
+    private func nextExternalApp() -> AppInfo? {
+        while let path = appState.externalPaths.first {
+            if let next = AppInfoFetcher.getAppInfo(atPath: path) { return next }
+            appState.externalPaths.removeFirst()
+        }
+        return nil
+    }
+
+    private func closeAppReview() {
+        appState.selectedItems = []
+        appState.appInfo = .empty
+        withAnimation(Animation.easeInOut(duration: animationEnabled ? 0.35 : 0)) {
+            appState.currentView = .empty
+        }
+    }
+
     private func removePath(_ path: URL) {
-        if let index = appState.externalPaths.firstIndex(of: path) {
-            appState.externalPaths.remove(at: index)
-            // Check if the removed path matches the current appInfo
-            if appState.appInfo.path == path {
-                // If there are more items in externalPaths, set appInfo to the next app
-                if let nextPath = appState.externalPaths.first {
-                    let nextApp = AppInfoFetcher.getAppInfo(atPath: nextPath)!
-                    updateOnMain {
-                        appState.appInfo = nextApp
-                    }
-                    showAppInFiles(appInfo: nextApp, appState: appState, locations: locations)
-                } else {
-                    // If no more items are left, set appInfo to .empty and change page to default view
-                    updateOnMain {
-                        appState.appInfo = .empty
-                        withAnimation(Animation.easeInOut(duration: animationEnabled ? 0.35 : 0)) {
-                            appState.currentView = .empty
-                        }
-                    }
-                }
-            }
+        appState.externalPaths.removeAll { $0 == path }
+        guard appState.appInfo.path == path else { return }
+        if let app = nextExternalApp() {
+            showAppInFiles(appInfo: app, appState: appState, locations: locations)
+        } else {
+            closeAppReview()
         }
+    }
+
+    private func refreshForSettings() {
+        guard !appState.isMovingToTrash, appState.currentView == .files,
+              !appState.appInfo.bundleIdentifier.isEmpty else { return }
+        showAppInFiles(appInfo: appState.appInfo, appState: appState, locations: locations)
     }
 
     private func updateSortedFiles() {
-        let sortedFilesSize = appState.appInfo.fileSize.keys.sorted(by: {
-            appState.appInfo.fileSize[$0, default: 0] > appState.appInfo.fileSize[$1, default: 0]
-        })
-
-        let sortedFilesAlpha = appState.appInfo.fileSize.keys.sorted { firstURL, secondURL in
-            let isFirstPathApp = firstURL.pathExtension == "app"
-            let isSecondPathApp = secondURL.pathExtension == "app"
-            if isFirstPathApp, !isSecondPathApp {
-                return true
-            } else if !isFirstPathApp, isSecondPathApp {
-                return false
-            } else {
-                //                return firstURL.lastPathComponent.pearFormat() < secondURL.lastPathComponent.pearFormat()
-                return showLocalized(url: firstURL).localizedCaseInsensitiveCompare(
-                    showLocalized(url: secondURL)) == .orderedAscending
+        let files = appState.appInfo.fileSize
+        let names = appState.appInfo.fileDisplayNames
+        let sort = selectedSort
+        let bundle = appState.appInfo.targetBundle.path
+        sortedFiles = files.keys.sorted { left, right in
+            if sort == .size {
+                let l = files[left, default: 0], r = files[right, default: 0]
+                return l == r ? left.path < right.path : l > r
             }
-        }
-
-        let sortedFilesByPath = appState.appInfo.fileSize.keys.sorted { firstURL, secondURL in
-            let isFirstPathApp = firstURL.pathExtension == "app"
-            let isSecondPathApp = secondURL.pathExtension == "app"
-            if isFirstPathApp, !isSecondPathApp {
-                return true
-            } else if !isFirstPathApp, isSecondPathApp {
-                return false
-            } else {
-                return firstURL.path.localizedCaseInsensitiveCompare(secondURL.path)
-                    == .orderedAscending
-            }
-        }
-
-        switch selectedSort {
-        case .size:
-            sortedFiles = sortedFilesSize
-        case .name:
-            sortedFiles = sortedFilesAlpha
-        case .path:
-            sortedFiles = sortedFilesByPath
-        }
-        //        sortedFiles = selectedSortAlpha ? sortedFilesAlpha : sortedFilesSize
-    }
-
-    private func removeZombieAssociations() {
-        updateOnMain {
-            let associatedFiles = ZombieFileStorage.shared.getAssociatedFiles(
-                for: appState.appInfo.path)
-
-            // Remove associated files from appInfo storage
-            appState.appInfo.fileSize = appState.appInfo.fileSize.filter {
-                !associatedFiles.contains($0.key)
-            }
-            appState.appInfo.fileIcon = appState.appInfo.fileIcon.filter {
-                !associatedFiles.contains($0.key)
-            }
-
-            // Remove from sorted list
-            sortedFiles.removeAll { associatedFiles.contains($0) }
-
-            // Remove from selected items
-            appState.selectedItems = appState.selectedItems.filter { !associatedFiles.contains($0) }
-
-            // Clear stored associations
-            ZombieFileStorage.shared.clearAssociations(for: appState.appInfo.path)
-            updateSortedFiles()
+            if (left.path == bundle) != (right.path == bundle) { return left.path == bundle }
+            let l = sort == .name ? names[left] ?? left.lastPathComponent : left.path
+            let r = sort == .name ? names[right] ?? right.lastPathComponent : right.path
+            let order = l.localizedCaseInsensitiveCompare(r)
+            return order == .orderedSame ? left.path < right.path : order == .orderedAscending
         }
     }
 
     private func removeSingleZombieAssociation(_ path: URL) {
-        updateOnMain {
-            var associatedFiles = ZombieFileStorage.shared.getAssociatedFiles(
-                for: appState.appInfo.path)
-
-            // Remove only the specified path
-            associatedFiles.removeAll { $0 == path }
-
-            // Update app info storage
-            appState.appInfo.fileSize.removeValue(forKey: path)
-            appState.appInfo.fileIcon.removeValue(forKey: path)
-
-            // Update sorted list
-            sortedFiles.removeAll { $0 == path }
-
-            // Update selected items
-            appState.selectedItems.remove(path)
-
-            // Update stored associations
-            if associatedFiles.isEmpty {
-                ZombieFileStorage.shared.clearAssociations(for: appState.appInfo.path)
-            } else {
-                ZombieFileStorage.shared.associatedFiles[appState.appInfo.path] = associatedFiles
-            }
-
-            // Remove from exclusion list
-            fsm.removePathZ(path.path)
-
-            // Final update
-            updateSortedFiles()
-        }
+        guard !appState.isMovingToTrash else { return }
+        let app = appState.appInfo
+        let storage = ZombieFileStorage.shared
+        storage.removeAssociation(appPath: app.path, zombieFilePath: path)
+        if storage.owners(of: path.path).isEmpty { fsm.removePathZ(path.path) }
+        showAppInFiles(appInfo: app, appState: appState, locations: locations)
     }
 
     // MARK: - Show Permissions Sheet
@@ -553,12 +622,6 @@ struct FilesView: View {
 
 }
 
-// Define the DeleteType enum
-enum DeleteType {
-    case fullDelete
-    case semiDelete
-}
-
 struct FileDetailsItem: View {
     @EnvironmentObject var appState: AppState
     @Environment(\.colorScheme) var colorScheme
@@ -570,21 +633,18 @@ struct FileDetailsItem: View {
 
     var body: some View {
 
-        let size = appState.appInfo.fileSize[path] ?? 0
         let fileIcon = appState.appInfo.fileIcon[path]
         let iconImage = fileIcon.flatMap { $0.map(Image.init(nsImage:)) }
-        let displaySize = formatByte(size: size).human
+        let displaySize = appState.appInfo.displaySize(of: [path])
 
-        HStack(alignment: .center, spacing: 15) {
-            Button(action: {
-                if !self.path.path.contains(".Trash") {
-                    isSelected.toggle()
-                }
-            }) {
+        HStack(alignment: .center, spacing: 10) {
+            Button { isSelected.toggle() } label: {
                 EmptyView()
             }
             .buttonStyle(CircleCheckboxButtonStyle(isSelected: isSelected))
-            .disabled(self.path.path.contains(".Trash"))
+            .disabled(!FileReviewSelection.canSelect(path) || appState.appInfo.reviewReasons[path] == .locked)
+            .accessibilityLabel(Text(verbatim: (path.path as NSString).abbreviatingWithTildeInPath))
+            .accessibilityAddTraits(isSelected ? .isSelected : [])
 
             if let appIcon = iconImage {
                 appIcon
@@ -597,11 +657,11 @@ struct FileDetailsItem: View {
 
             VStack(alignment: .leading, spacing: 5) {
                 HStack(alignment: .center) {
-                    Text(showLocalized(url: path))
+                    Text(verbatim: appState.appInfo.fileDisplayNames[path] ?? path.lastPathComponent)
                         .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
                         .font(.title3)
                         .lineLimit(1)
-                        .truncationMode(.tail)
+                        .truncationMode(.middle)
                         .help(path.lastPathComponent)
                         .overlay {
                             if isHovered {
@@ -618,11 +678,17 @@ struct FileDetailsItem: View {
                             }
                         }
 
-                    if isNested(path: path) {
+                    if let match = appState.appInfo.reviewReasons[path] {
+                        Label(match == .locked ? "Locked" : "Review", systemImage: match == .locked ? "lock" : "hand.raised")
+                            .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
+                            .fixedSize()
+                            .help(match.explanation)
+                            .accessibilityLabel(match.explanation)
+                    } else if isNested(path: path) {
                         InfoButton(
                             text: String(
                                 localized:
-                                    "Application file is nested within subdirectories. To prevent deleting incorrect folders, Pearcleaner will leave these alone. You may manually delete the remaining folders if required."
+                                    "Application file is nested within subdirectories. To prevent deleting incorrect folders, Pear Review will leave these alone. You may manually delete the remaining folders if required."
                             ))
                     }
 
@@ -630,7 +696,7 @@ struct FileDetailsItem: View {
                         imageView
                     }
 
-                    if ZombieFileStorage.shared.isPathAssociated(path) {
+                    if ZombieFileStorage.shared.isAssociated(path, with: appState.appInfo.path) {
                         Image(systemName: "link")
                             .resizable()
                             .scaledToFit()
@@ -641,12 +707,10 @@ struct FileDetailsItem: View {
 
                 }
 
-                path.path.pathWithArrows(
-                    separatorColor: ThemeColors.shared(for: colorScheme).primaryText
-                )
-                .font(.footnote)
-                .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                .help(path.path)
+                path.path.pathWithArrows()
+                    .font(.callout)
+                    .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
+                    .help(path.path)
 
             }
             .onTapGesture {
@@ -659,15 +723,17 @@ struct FileDetailsItem: View {
                 }
             }
 
-            Spacer()
+            Spacer(minLength: 0)
 
-            Text(verbatim: "\(displaySize)")
+            Text(verbatim: displaySize)
+                .monospacedDigit()
+                .fixedSize()
                 .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
 
         }
         .padding(.vertical, 8)
         .contextMenu {
-            if path.pathExtension == "app" {
+            if path.path == appState.appInfo.targetBundle.path {
                 Button("Open \(path.deletingPathExtension().lastPathComponent)") {
                     NSWorkspace.shared.open(path)
                 }
@@ -680,7 +746,7 @@ struct FileDetailsItem: View {
                 NSWorkspace.shared.selectFile(
                     path.path, inFileViewerRootedAtPath: path.deletingLastPathComponent().path)
             }
-            if ZombieFileStorage.shared.isPathAssociated(path) {
+            if ZombieFileStorage.shared.isAssociated(path, with: appState.appInfo.path) {
                 Button("Unlink File") {
                     removeAssociation(path)
                 }

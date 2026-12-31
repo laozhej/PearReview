@@ -1,3 +1,4 @@
+// Modified for the personal Pear Review build on 2026-12-29.
 //
 //  SidebarView.swift
 //  Pearcleaner
@@ -10,32 +11,23 @@ import SwiftUI
 import AlinFoundation
 
 struct SidebarView: View {
-    @EnvironmentObject var appState: AppState
-    @Environment(\.colorScheme) var colorScheme
-    @Binding var infoSidebar: Bool
     let displaySizeTotal: String
 
     var body: some View {
-        if infoSidebar {
-            HStack {
-                Spacer()
-
-                VStack(spacing: 0) {
-                    AppDetailsHeaderView(displaySizeTotal: displaySizeTotal)
-                    Divider().padding(.vertical, 5)
-                    AppDetails()
-                    Spacer()
-                    ExtraOptions()
-                }
-                .padding()
-                .frame(width: 250)
-                .ifGlassSidebar()
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                AppDetailsHeaderView(displaySizeTotal: displaySizeTotal)
+                Divider()
+                AppDetails()
             }
-            .background(.black.opacity(0.00000000001))
-            .transition(.move(edge: .trailing))
-            .onTapGesture {
-                infoSidebar = false
+            .padding()
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            VStack(spacing: 0) {
+                Divider()
+                ExtraOptions().padding(12)
             }
+            .background(.bar)
         }
     }
 }
@@ -59,65 +51,52 @@ struct AppDetailsHeaderView: View {
             headerDetailRow(label: "Bundle", value: appState.appInfo.bundleIdentifier)
             headerDetailRow(label: "Total size of all files", value: displaySizeTotal)
 
-            //MARK: Badges
-            HStack(alignment: .center, spacing: 5) {
-
-                if appState.appInfo.webApp { badge("web") }
-                if appState.appInfo.wrapped { badge("iOS") }
-                if appState.appInfo.arch != .empty { badge(appState.appInfo.arch.type) }
-                badge(appState.appInfo.system ? "system" : "user")
-                if appState.appInfo.brew { badge("brew") }
-                if appState.appInfo.hasSparkle { badge("sparkle") }
-                if appState.appInfo.isAppStore { badge("mas") }
-                if appState.appInfo.steam { badge("steam") }
-
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 6) { badges }
+                VStack(alignment: .leading, spacing: 6) { badges }
             }
-            .padding(.bottom, 8)
+            .font(.callout)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     @ViewBuilder
-    private func headerMain() -> some View {
-        VStack(alignment: .center) {
-            if let appIcon = appState.appInfo.appIcon {
-                Image(nsImage: appIcon)
-                    .resizable()
-                    .scaledToFit()
-                    .frame(width: 50, height: 50)
-                    .shadow(color: appState.appInfo.averageColor ?? .black, radius: 6)
-            }
-
-            Text(appState.appInfo.appName)
-                .font(.title3)
-                .fontWeight(.bold)
-                .lineLimit(2)
-                .padding(4)
-                .padding(.horizontal, 2)
-//                .background {
-//                    RoundedRectangle(cornerRadius: 8)
-//                        .fill(appState.appInfo.averageColor ?? .clear)
-//                }
-        }
-        .frame(maxWidth: .infinity, alignment: .center)
-        .padding(.vertical, 5)
+    private var badges: some View {
+        if appState.appInfo.webApp { badge("Web") }
+        if appState.appInfo.wrapped { badge("iOS") }
+        if appState.appInfo.arch != .empty { badge(appState.appInfo.arch.filterTitle) }
+        badge(appState.appInfo.system ? String(localized: "System") : String(localized: "User"))
+        if appState.appInfo.brew { badge("Homebrew") }
+        if appState.appInfo.hasSparkle { badge("Sparkle") }
+        if appState.appInfo.isAppStore { badge("App Store") }
+        if appState.appInfo.steam { badge("Steam") }
     }
 
-    @ViewBuilder
-    private func headerDetailRow(label: String, value: String) -> some View {
-        VStack(alignment: .leading) {
-            Text(label)
-                .font(.subheadline)
-                .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-            Text(value)
+    private func headerMain() -> some View {
+        HStack(spacing: 10) {
+            AppSidebarIcon(app: appState.appInfo, size: 42)
+            Text(verbatim: appState.appInfo.appName)
+                .font(.title3.weight(.semibold))
+                .lineLimit(2)
+                .textSelection(.enabled)
         }
-        .padding(.bottom, 5)
+        .padding(.bottom, 4)
+    }
+
+    private func headerDetailRow(label: LocalizedStringKey, value: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(label).foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
+            Text(verbatim: value.isEmpty ? "—" : value)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.bottom, 4)
     }
 
     @ViewBuilder
     private func badge(_ text: String) -> some View {
-        Text(text)
-            .font(.footnote)
+        Text(verbatim: text)
+            .fixedSize()
             .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
@@ -132,7 +111,6 @@ struct AppDetails: View {
     @EnvironmentObject var locations: Locations
     @Environment(\.colorScheme) var colorScheme
     @AppStorage("settings.general.searchSensitivity") private var globalSensitivityLevel: SearchSensitivityLevel = .strict
-    @State private var isSliderActive: Bool = false
 
     private var localSensitivity: SearchSensitivityLevel {
         get {
@@ -150,47 +128,16 @@ struct AppDetails: View {
             detailRow(label: "Date Created", value: appState.appInfo.creationDate.map { formattedMDDate(from: $0) })
             detailRow(label: "Date Added", value: appState.appInfo.dateAdded.map { formattedMDDate(from: $0) })
             detailRow(label: "Modified Date", value: appState.appInfo.contentChangeDate.map { formattedMDDate(from: $0) })
-            detailRow(label: "Last Used Date".localized(), value: appState.appInfo.lastUsedDate.map { formattedMDDate(from: $0) })
+            detailRow(label: "Last Used Date", value: appState.appInfo.lastUsedDate.map { formattedMDDate(from: $0) })
 
             Divider().padding(.vertical, 5)
 
-            // Sensitivity Level Slider
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text("Custom Sensitivity")
-                        .font(.subheadline)
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                    Spacer()
-                    Text(localSensitivity.title)
-                        .font(.caption)
-                        .fontWeight(.semibold)
-                        .foregroundStyle(localSensitivity.color)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background {
-                            RoundedRectangle(cornerRadius: 4)
-                                .fill(ThemeColors.shared(for: colorScheme).secondaryBG)
-                        }
-                }
-
-                HStack {
-                    Text("Fewer files").textCase(.uppercase).font(.caption2).foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                    Slider(value: Binding(
-                        get: { Double(localSensitivity.rawValue) },
-                        set: { newValue in
-                            let newLevel = SearchSensitivityLevel(rawValue: Int(newValue)) ?? .strict
-                            localSensitivity = newLevel
-                        }
-                    ), in: 0...Double(SearchSensitivityLevel.allCases.count - 1), step: 1,
-                           onEditingChanged: { editing in
-                        isSliderActive = editing
-                        if !editing {
-                            // User finished adjusting the slider, now refresh with new sensitivity
-                            refreshFiles()
-                        }
-                    })
-                    .tint(localSensitivity.color)
-                    Text("Most files").textCase(.uppercase).font(.caption2).foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Custom Sensitivity")
+                    .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
+                ViewThatFits(in: .horizontal) {
+                    sensitivityPicker.pickerStyle(.segmented).fixedSize(horizontal: true, vertical: false)
+                    sensitivityPicker.pickerStyle(.menu)
                 }
             }
             .padding(.bottom, 8)
@@ -200,16 +147,34 @@ struct AppDetails: View {
     }
 
 
+    private var sensitivityPicker: some View {
+        Picker("Custom Sensitivity", selection: Binding(
+            get: { localSensitivity },
+            set: { level in
+                guard localSensitivity != level, !appState.isMovingToTrash,
+                      appState.fileScan == nil, appState.currentView == .files else { return }
+                localSensitivity = level
+                refreshFiles()
+            }
+        )) {
+            ForEach(SearchSensitivityLevel.allCases) { level in
+                Text(level.title).tag(level)
+            }
+        }
+        .labelsHidden()
+        .help(Text(verbatim: localSensitivity.description))
+    }
+
     private func refreshFiles() {
         // Refresh the file search with the current sensitivity level
         showAppInFiles(appInfo: appState.appInfo, appState: appState, locations: locations)
     }
 
     @ViewBuilder
-    private func detailRow(label: String, value: String?, location: Bool = false) -> some View {
+    private func detailRow(label: LocalizedStringKey, value: String?, location: Bool = false) -> some View {
         VStack(alignment: .leading) {
             HStack(spacing: 2) {
-                Text(label.localized())
+                Text(label)
                 if location {
                     Button {
                         NSWorkspace.shared.selectFile(appState.appInfo.path.path, inFileViewerRootedAtPath: appState.appInfo.path.deletingLastPathComponent().path)
@@ -217,13 +182,17 @@ struct AppDetails: View {
                         Image(systemName: "folder")
                     }
                     .buttonStyle(.borderless)
+                    .accessibilityLabel("Show in Finder")
+                    .help("Show in Finder")
                 }
 
             }
             .font(.subheadline)
             .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
 
-            Text(value ?? "--")
+            Text(verbatim: value ?? "—")
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .padding(.bottom, 5)
     }
@@ -248,8 +217,7 @@ struct ExtraOptions: View {
     @State private var isLoadingCasks: Bool = false
 
     var body: some View {
-        HStack() {
-            Text("Click to dismiss").font(.caption).foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText.opacity(0.5))
+        HStack {
             Spacer()
             Menu {
                 Toggle("Show sidebar on view load", isOn: $showSidebarOnLoad)
@@ -278,15 +246,23 @@ struct ExtraOptions: View {
 
                 Divider()
 
-                if appState.appInfo.arch == .universal {
+                if appState.appInfo.arch == .universal && !appState.appInfo.wrapped {
                     Button("Lipo Architectures") {
+                        let app = appState.appInfo
                         let title = NSLocalizedString("App Lipo", comment: "Lipo alert title")
-                        let message = String(format: NSLocalizedString("Pearcleaner will strip the %@ architecture from %@'s executable file to save space. Would you like to proceed?", comment: "Lipo alert message"), isOSArm() ? "intel" : "arm64", appState.appInfo.appName)
+                        let message = String(format: NSLocalizedString("Pear Review will strip the %@ architecture from %@'s executable file to save space. Would you like to proceed?", comment: "Lipo alert message"), isOSArm() ? "intel" : "arm64", app.appName)
                         showCustomAlert(title: title, message: message, style: .informational, onOk: {
                             Task {
-                                // Kill app if running before lipo'ing to prevent corruption
-                                await killApp(appId: appState.appInfo.bundleIdentifier)
-                                let _ = thinAppBundleArchitecture(at: appState.appInfo.path, of: appState.appInfo.arch)
+                                let warning = String(localized: "Could not thin this app. Refresh the list and review it again.")
+                                guard appState.appInfo.id == app.id,
+                                      checkAppBundleArchitecture(at: app.path.path) == .universal else {
+                                    showCustomAlert(title: app.appName, message: warning, style: .warning)
+                                    return
+                                }
+                                await killApp(appId: app.bundleIdentifier)
+                                if !thinAppBundleArchitecture(at: app.path, of: app.arch).0 {
+                                    showCustomAlert(title: app.appName, message: warning, style: .warning)
+                                }
                             }
                         })
                     }

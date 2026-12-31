@@ -1,3 +1,4 @@
+// Modified for the personal Pear Review build on 2026-12-29.
 //
 //  PackageDetailsSidebar.swift
 //  Pearcleaner
@@ -6,33 +7,24 @@
 //
 
 import SwiftUI
-import AlinFoundation
 
 struct PackageDetailsSidebar: View {
-    @Binding var drawerOpen: Bool
-    let package: HomebrewSearchResult?
+    let package: HomebrewSearchResult
     let isCask: Bool
     let onClose: () -> Void
 
     var body: some View {
-        if drawerOpen, let package = package {
-            HStack(spacing: 0) {
-                Spacer()
-
-                PackageDetailsDrawer(
-                    package: package,
-                    isCask: isCask,
-                    onClose: onClose
-                )
-//                .padding()
-                .frame(width: 300)
-                .ifGlassSidebar()
+        PackageDetailsDrawer(package: package, isCask: isCask)
+            .id(package.id)
+            .safeAreaInset(edge: .top, alignment: .trailing, spacing: 0) {
+                Button(action: onClose) {
+                    Label("Close inspector", systemImage: "xmark.circle.fill")
+                        .labelStyle(.iconOnly)
+                }
+                .buttonStyle(.borderless)
+                .help("Close inspector")
+                .padding(.top, 8)
+                .padding(.trailing, 12)
             }
-            .background(.black.opacity(0.00000000001))
-            .transition(.move(edge: .trailing))
-            .onTapGesture {
-                onClose()
-            }
-        }
     }
 }

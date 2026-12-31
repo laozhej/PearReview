@@ -1,3 +1,4 @@
+// Modified for the personal Pear Review build on 2026-12-15.
 //
 //  DeleteHistoryView.swift
 //  Pearcleaner
@@ -15,7 +16,14 @@ struct DeleteHistoryView: View {
     @StateObject private var historyManager = UndoHistoryManager.shared
     @Environment(\.colorScheme) var colorScheme
     @State private var selectedRecords = Set<UUID>()
-    @State private var isRestoring = false
+
+    private var isRestoring: Bool { historyManager.isRestoring }
+
+    private var availableIDs: Set<UUID> {
+        Set(historyManager.history.filter(historyManager.isRecordValid).map(\.id))
+    }
+
+    private var selectedIDs: Set<UUID> { selectedRecords.intersection(availableIDs) }
 
     var body: some View {
         StandardSheetView(
@@ -23,28 +31,21 @@ struct DeleteHistoryView: View {
             width: 700,
             height: 500,
             onClose: {
+                guard !isRestoring else { return }
                 appState.showDeleteHistory = false
             },
             content: {
                 if historyManager.history.isEmpty {
-                    VStack {
-                        Spacer()
-                        Text("No delete history")
-                            .font(.title2)
-                            .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                        Text("Deleted files will appear here")
-                            .font(.caption)
-                            .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                        Spacer()
-                    }
-                    .frame(maxWidth: .infinity)
+                    Text("No delete history")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     VStack(alignment: .leading, spacing: 10) {
-                        // Info text
-                        Text("Restore previously deleted files from trash (last 10 operations)")
-                            .font(.caption)
-                            .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                            .padding(.bottom, 5)
+                        if let issue = historyManager.restoreIssue {
+                            restoreWarning(issue)
+                        } else {
+                            Text("Restore previously deleted files from trash (last 10 operations)")
+                                .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
+                        }
 
                         // List of history records
                         ScrollView {
@@ -52,7 +53,7 @@ struct DeleteHistoryView: View {
                                 ForEach(Array(historyManager.history.enumerated()), id: \.element.id) { index, record in
                                     HistoryRecordRow(
                                         record: record,
-                                        isSelected: selectedRecords.contains(record.id),
+                                        isSelected: selectedIDs.contains(record.id),
                                         isValid: historyManager.isRecordValid(record),
                                         onToggle: {
                                             if selectedRecords.contains(record.id) {
@@ -69,18 +70,19 @@ struct DeleteHistoryView: View {
                                 }
                             }
                         }
+                        .disabled(isRestoring)
                         .background(ThemeColors.shared(for: colorScheme).secondaryBG)
                         .cornerRadius(8)
                     }
                 }
             },
             selectionControls: {
-                if !historyManager.history.isEmpty {
-                    Button(selectedRecords.count == historyManager.history.count ? "Deselect All" : "Select All") {
-                        if selectedRecords.count == historyManager.history.count {
+                if !availableIDs.isEmpty {
+                    Button(selectedIDs == availableIDs ? "Deselect All" : "Select All") {
+                        if selectedIDs == availableIDs {
                             selectedRecords.removeAll()
                         } else {
-                            selectedRecords = Set(historyManager.history.map { $0.id })
+                            selectedRecords = availableIDs
                         }
                     }
                     .buttonStyle(ControlGroupButtonStyle(
@@ -105,7 +107,7 @@ struct DeleteHistoryView: View {
                     ))
                     .disabled(isRestoring)
 
-                    if !selectedRecords.isEmpty {
+                    if !selectedIDs.isEmpty || isRestoring {
                         Divider().frame(height: 10)
                         
                         Button {
@@ -118,7 +120,7 @@ struct DeleteHistoryView: View {
                                     Text("Restoring...")
                                 }
                             } else {
-                                Label("Restore \(selectedRecords.count)", systemImage: "arrow.uturn.backward")
+                                Label("Restore \(selectedIDs.count)", systemImage: "arrow.uturn.backward")
                             }
                         }
                         .buttonStyle(ControlGroupButtonStyle(
@@ -133,56 +135,48 @@ struct DeleteHistoryView: View {
                 .controlGroup(Capsule(style: .continuous), level: .primary)
             }
         )
-    }
-
-    private func restoreSelectedRecords() {
-        isRestoring = true
-
-        let recordsToRestore = historyManager.history.filter { selectedRecords.contains($0.id) }
-
-        Task {
-            do {
-                try await historyManager.restoreRecords(recordsToRestore)
-                selectedRecords.removeAll()
-                isRestoring = false
-
-                // Refresh app list and file view (same as Undo Removal in AppCommands)
-                await MainActor.run {
-                    if appState.currentPage == .plugins {
-                        NotificationCenter.default.post(name: NSNotification.Name("PluginsViewShouldRefresh"), object: nil)
-                    } else if appState.currentPage == .fileSearch {
-                        NotificationCenter.default.post(name: NSNotification.Name("FileSearchViewShouldUndo"), object: nil)
-                    } else if appState.currentPage == .orphans {
-                        NotificationCenter.default.post(name: NSNotification.Name("ZombieViewShouldRefresh"), object: nil)
-                    } else if appState.currentPage == .packages {
-                        NotificationCenter.default.post(name: NSNotification.Name("PackagesViewShouldRefresh"), object: nil)
-                    } else if appState.currentPage == .development {
-                        NotificationCenter.default.post(name: NSNotification.Name("DevelopmentViewShouldRefresh"), object: nil)
-                    } else {
-                        // Use default non-streaming mode for undo (needs full AppInfo)
-                        loadApps(folderPaths: fsm.folderPaths)
-                        // After reload, if we're viewing files, refresh the file view
-                        if appState.currentView == .files {
-                            Task { @MainActor in
-                                try? await Task.sleep(nanoseconds: 500_000_000)
-                                showAppInFiles(appInfo: appState.appInfo, appState: appState, locations: locations)
-                            }
-                        }
-                    }
-                }
-
-                // Close sheet if no history remains
-                if historyManager.history.isEmpty {
-                    await MainActor.run {
-                        appState.showDeleteHistory = false
-                    }
-                }
-            } catch {
-                printOS("❌ Failed to restore records: \(error.localizedDescription)")
-                isRestoring = false
+        .interactiveDismissDisabled(isRestoring)
+        .onAppear {
+            historyManager.refreshAvailability()
+            if let id = historyManager.restoreIssue?.recordID, availableIDs.contains(id) {
+                selectedRecords = [id]
             }
         }
     }
+
+    @ViewBuilder
+    private func restoreWarning(_ issue: UndoHistoryManager.RestoreIssue) -> some View {
+        let message = switch issue.problem {
+        case .conflict: String(localized: "A file already exists at the original location for \(issue.appName).")
+        case .missing: String(localized: "An item for \(issue.appName) is missing from Trash.")
+        case .failed: String(localized: "Couldn’t finish restoring \(issue.appName).")
+        }
+        if issue.paths.isEmpty {
+            Label(message, systemImage: "exclamationmark.triangle")
+        } else {
+            DisclosureGroup {
+                ForEach(issue.paths, id: \.self) { path in
+                    Text(verbatim: (path as NSString).abbreviatingWithTildeInPath)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            } label: {
+                Label(message, systemImage: "exclamationmark.triangle")
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private func restoreSelectedRecords() {
+        let ids = selectedIDs
+        guard !isRestoring, !ids.isEmpty else { return }
+        Task { @MainActor in
+            await restoreRemovedFiles(ids, appState: appState, fsm: fsm, locations: locations)
+            selectedRecords.formIntersection(availableIDs)
+            if historyManager.history.isEmpty { appState.showDeleteHistory = false }
+        }
+    }
+
 }
 
 // MARK: - History Record Row
@@ -205,11 +199,13 @@ struct HistoryRecordRow: View {
             }
             .buttonStyle(CircleCheckboxButtonStyle(isSelected: isSelected))
             .disabled(!isValid)
+            .accessibilityLabel(Text(verbatim: record.appName))
+            .accessibilityAddTraits(isSelected ? .isSelected : [])
 
             VStack(alignment: .leading, spacing: 4) {
                 // App name and timestamp
                 HStack {
-                    Text(record.appName)
+                    Text(verbatim: record.appName)
                         .font(.headline)
                         .foregroundStyle(isValid ? ThemeColors.shared(for: colorScheme).primaryText : ThemeColors.shared(for: colorScheme).secondaryText.opacity(0.5))
 

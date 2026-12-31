@@ -1,3 +1,4 @@
+// Modified for the personal Pear Review build: macOS 27 compatibility.
 //
 //  PermissionsSheetView.swift
 //  Pearcleaner
@@ -38,7 +39,7 @@ class PermissionManagerLocal: ObservableObject {
         var fullDiskAccess: Bool?
 
         var checkedPermissions: [PermissionType] {
-            return fullDiskAccess != nil ? [.fullDiskAccess] : []
+            return [.fullDiskAccess]
         }
 
         var grantedPermissions: [PermissionType] {
@@ -55,7 +56,13 @@ class PermissionManagerLocal: ObservableObject {
 
     /// Check Full Disk Access permission with retry logic
     /// Uses higher priority QoS and faster syscall for better reliability
-    private func checkFullDiskAccess(completion: @escaping (Bool) -> Void) {
+    private func checkFullDiskAccess(completion: @escaping (Bool?) -> Void) {
+        if #available(macOS 27.0, *) {
+            // Neither the privacy database nor another app's container is a
+            // supported global permission-status query on macOS 27.
+            DispatchQueue.main.async { completion(nil) }
+            return
+        }
         DispatchQueue.global(qos: .userInitiated).async {  // Higher priority than .background
             let result = self.attemptFDACheck(maxAttempts: 2, delayMs: 100)
             DispatchQueue.main.async {
@@ -131,8 +138,8 @@ struct PermissionsSheetView: View {
                 ForEach(results.checkedPermissions, id: \.self) { permission in
                     HStack {
                         // Status icon (keep green/red for universal recognition)
-                        Image(systemName: results.grantedPermissions.contains(permission) ? "checkmark.circle.fill" : "xmark.circle.fill")
-                            .foregroundColor(results.grantedPermissions.contains(permission) ? .green : .red)
+                        Image(systemName: results.fullDiskAccess == nil ? "questionmark.circle" : (results.fullDiskAccess == true ? "checkmark.circle.fill" : "xmark.circle.fill"))
+                            .foregroundColor(results.fullDiskAccess == nil ? .secondary : (results.fullDiskAccess == true ? .green : .red))
 
                         // Permission name
                         Text(permissionName(for: permission))
@@ -144,12 +151,18 @@ struct PermissionsSheetView: View {
                         Button {
                             openSettingsForPermission(permission)
                         } label: {
-                            Text(LocalizedStringKey("View"))
+                            Text("Open Settings")
                                 .foregroundStyle(ThemeColors.shared(for: colorScheme).accent)
                         }
                     }
                     .padding(5)
                 }
+            }
+
+            if permissionManager.results?.fullDiskAccess == nil {
+                Text("Verify disk and app-data access in System Settings. Unreadable locations are reported after scanning.")
+                    .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             Divider()

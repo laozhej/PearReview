@@ -1,3 +1,4 @@
+// Modified for the personal Pear Review build on 2026-12-30.
 //
 //  PackageView.swift
 //  Pearcleaner
@@ -8,13 +9,17 @@
 import SwiftUI
 import AlinFoundation
 
-enum PackageSortOption: String, CaseIterable {
+private enum PackageSortOption: String, CaseIterable {
     case packageName = "Name"
     case packageId = "ID"
     case installer = "Installer"
+    case version = "Version"
+    case installDate = "Install Date"
+    case size = "Size"
+    case files = "Files"
 
     var displayName: String {
-        return self.rawValue
+        String(localized: String.LocalizationValue(rawValue))
     }
 
     var systemImage: String {
@@ -22,6 +27,22 @@ enum PackageSortOption: String, CaseIterable {
         case .packageName: return "list.bullet"
         case .packageId: return "number"
         case .installer: return "app.badge"
+        case .version: return "tag"
+        case .installDate: return "calendar"
+        case .size: return "internaldrive"
+        case .files: return "doc.on.doc"
+        }
+    }
+
+    var comparator: KeyPathComparator<PackageInfo> {
+        switch self {
+        case .packageName: return .init(\.displayName)
+        case .packageId: return .init(\.packageId)
+        case .installer: return .init(\.installProcessName)
+        case .version: return .init(\.version)
+        case .installDate: return .init(\.installTimestamp)
+        case .size: return .init(\.totalSizeFromBOM)
+        case .files: return .init(\.totalFilesInBOM)
         }
     }
 }
@@ -39,13 +60,14 @@ struct PackageInfo: Identifiable, Hashable, Equatable {
     let installLocation: String
     var bomFilesLoaded: Bool = false
 
-    // NEW: Additional metadata from private PKG APIs
+    // Additional metadata from the installer receipt.
     let packageGroups: [String]           // Groups this package belongs to
     let additionalInfo: String            // Extra package information
-    let isSecure: Bool                    // Whether package is signed/secure
+    let readOnly: Bool
+    let receiptStamps: [ReceiptCatalog.Stamp]
     let receiptStoragePaths: [String]     // All receipt file paths
-    let totalSizeFromBOM: Int64           // Total installed size from BOM
-    let totalFilesInBOM: Int              // Total file count from BOM
+    var totalSizeFromBOM: Int64           // Total installed size from BOM
+    var totalFilesInBOM: Int              // Total file count from BOM
 
     var displayName: String {
         if !packageFileName.isEmpty {
@@ -60,23 +82,58 @@ struct PackageInfo: Identifiable, Hashable, Equatable {
     }
 }
 
+private extension PackageInfo {
+    var identityLabel: String {
+        displayName == packageId ? packageId : "\(displayName)\n\(packageId)"
+    }
+
+    var installationDate: Date? {
+        guard let time = TimeInterval(installDate), time.isFinite else { return nil }
+        return Date(timeIntervalSince1970: time)
+    }
+
+    var installTimestamp: TimeInterval {
+        if let installationDate { return installationDate.timeIntervalSince1970 }
+        // Some receipts contain a calendar date without a time of day.
+        guard !installDate.isEmpty else { return -.infinity }
+        let calendarDate = Date.ISO8601FormatStyle(timeZone: .current).year().month().day()
+        return (try? calendarDate.parse(installDate))?.timeIntervalSince1970 ?? -.infinity
+    }
+
+    func dateLabel(detailed: Bool = false) -> String {
+        guard let installationDate else { return installDate.isEmpty ? "—" : installDate }
+        return installationDate.formatted(date: detailed ? .abbreviated : .numeric,
+                                          time: detailed ? .standard : .omitted)
+    }
+
+
+    var sizeLabel: String {
+        totalSizeFromBOM > 0 ? totalSizeFromBOM.formatted(.byteCount(style: .file)) : "—"
+    }
+
+    var fileCountLabel: String {
+        totalFilesInBOM > 0 ? totalFilesInBOM.formatted() : "—"
+    }
+}
+
 struct PackageView: View {
     @EnvironmentObject var appState: AppState
-    @Environment(\.colorScheme) var colorScheme
-    @ObservedObject private var consoleManager = GlobalConsoleManager.shared
     @State private var packages: [PackageInfo] = []
-    @State private var packageIds: [String] = []
     @State private var isLoading: Bool = false
+    @State private var receiptReadFailed = false
     @State private var lastRefreshDate: Date?
     @State private var searchText: String = ""
-    @State private var expandedPackages: Set<String> = []
-    @State private var sortOption: PackageSortOption = .packageName
+    @State private var selectedPackage: PackageInfo.ID?
+    @State private var showingDetails = false
+    @State private var pendingForget: PackageInfo?
+    @State private var loadingReceipts: [PackageInfo.ID: Task<[String]?, Never>] = [:]
+    @State private var unreadableReceipts = Set<PackageInfo.ID>()
+    @State private var sortOrder: [KeyPathComparator<PackageInfo>] = [.init(\.displayName)]
+    @FocusState private var tableFocused: Bool
     @AppStorage("settings.interface.scrollIndicators") private var scrollIndicators: Bool = false
 
     // Uninstall sheet state
     @State private var uninstallSheetWindow: NSWindow?
-    @State private var packageToUninstall: PackageInfo?
-    @State private var filesToUninstall: [String] = []
     @State private var selectedFilesToUninstall: Set<String> = []
 
     private var filteredPackages: [PackageInfo] {
@@ -90,142 +147,89 @@ struct PackageView: View {
             }
         }
 
-        switch sortOption {
-        case .packageName:
-            packages = packages.sorted { first, second in
-                return first.displayName.localizedCaseInsensitiveCompare(second.displayName) == .orderedAscending
-            }
-        case .packageId:
-            packages = packages.sorted { first, second in
-                return first.packageId.localizedCaseInsensitiveCompare(second.packageId) == .orderedAscending
-            }
-        case .installer:
-            packages = packages.sorted { first, second in
-                // Handle empty installer names by putting them at the end
-                if first.installProcessName.isEmpty && second.installProcessName.isEmpty {
-                    return first.displayName.localizedCaseInsensitiveCompare(second.displayName) == .orderedAscending
-                } else if first.installProcessName.isEmpty {
-                    return false
-                } else if second.installProcessName.isEmpty {
-                    return true
-                } else {
-                    return first.installProcessName.localizedCaseInsensitiveCompare(second.installProcessName) == .orderedAscending
+        // Keep receipts without a recorded installer at the end.
+        if sortOption == .installer {
+            return packages.sorted { first, second in
+                if first.installProcessName.isEmpty != second.installProcessName.isEmpty {
+                    return !first.installProcessName.isEmpty
                 }
+                if first.installProcessName == second.installProcessName {
+                    return first.displayName.localizedStandardCompare(second.displayName) == .orderedAscending
+                }
+                return first.installProcessName.localizedStandardCompare(second.installProcessName) == .orderedAscending
             }
         }
+        return packages.sorted(using: sortOrder)
+    }
 
-        return packages
+    private var sortOption: PackageSortOption {
+        PackageSortOption.allCases.first { $0.comparator.keyPath == sortOrder.first?.keyPath } ?? .packageName
     }
 
     var body: some View {
+        let visible = filteredPackages
+        let selection = selectedPackage.flatMap { id in visible.first(where: { $0.id == id }) }
         VStack(alignment: .leading, spacing: 0) {
-
-            // Search bar
-            HStack {
-                Image(systemName: "magnifyingglass")
-                    .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-
-                TextField("Search...", text: $searchText)
-                    .textFieldStyle(.plain)
-                    .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-
+            UtilityListHeader(search: $searchText, lastRefresh: lastRefreshDate, submit: {
+                guard let first = visible.first else { return }
+                selectedPackage = first.id
+                tableFocused = true
+            }) {
+                if !isLoading && !visible.isEmpty {
+                    Text(visible.count == 1 ? LocalizedStringKey("1 package") : "\(visible.count) packages")
+                }
+            }
+            if receiptReadFailed {
+                Label("Some receipts could not be verified. The package list is incomplete.", systemImage: "exclamationmark.triangle")
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal)
+            }
+            if isLoading {
+                ProgressView("Loading packages...")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if visible.isEmpty {
                 if !searchText.isEmpty {
-                    Button {
+                    UtilityListEmptyState(message: "No results", icon: "magnifyingglass", action: "Clear Search") {
                         searchText = ""
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
                     }
-                    .buttonStyle(.plain)
+                } else {
+                    UtilityListEmptyState(message: "No packages found", icon: "shippingbox",
+                                          action: "Refresh", perform: refreshPackages)
                 }
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .foregroundStyle(ThemeColors.shared(for: colorScheme).accent)
-            .controlGroup(Capsule(style: .continuous), level: .primary)
-            .padding(.top, 5)
-
-            if isLoading && packages.isEmpty {
-                VStack(alignment: .center, spacing: 10) {
-                    Spacer()
-                    ProgressView()
-                        .scaleEffect(1.5)
-                    Text("Loading packages...")
-                        .font(.title2)
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                    Spacer()
-                }
-                .frame(maxWidth: .infinity)
-            } else if filteredPackages.isEmpty && !isLoading {
-                VStack(alignment: .center) {
-                    Spacer()
-                    Text("No packages found")
-                        .font(.title2)
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                    Spacer()
-                }
-                .frame(maxWidth: .infinity)
             } else {
-                
-                // Stats header
-                HStack {
-                    Text("\(filteredPackages.count) package\(filteredPackages.count == 1 ? "" : "s")")
-                        .font(.caption)
-                        .monospacedDigit()
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-
-                    if isLoading {
-                        Text("Loading...")
-                            .font(.caption)
-                            .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                    }
-
-                    Spacer()
-
-                    if let lastRefresh = lastRefreshDate {
-                        TimelineView(.periodic(from: lastRefresh, by: 1.0)) { _ in
-                            Text("Updated \(formatRelativeTime(lastRefresh))")
-                                .font(.caption)
-                                .monospacedDigit()
-                                .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
+                GeometryReader { geometry in
+                    let minima = WindowLayout.packagePaneMinima(height: geometry.size.height)
+                    VSplitView {
+                        packageTable(visible)
+                            .frame(minHeight: minima.list)
+                        if showingDetails, let package = selection {
+                            packageDetails(package)
+                                .id(package.id)
+                                .frame(minHeight: minima.detail, idealHeight: minima.detail + 15)
                         }
                     }
+                    .frame(width: geometry.size.width, height: geometry.size.height)
                 }
-                .padding(.vertical)
-
-                ScrollView {
-                    LazyVStack(spacing: 8) {
-                        ForEach(filteredPackages, id: \.id) { package in
-                            PackageRowView(
-                                package: package,
-                                isExpanded: expandedPackages.contains(package.packageId),
-                                sortOption: sortOption
-                            ) {
-                                toggleExpansion(for: package.packageId)
-                            } onForget: {
-                                forgetPackage(package)
-                            } onUninstall: {
-                                uninstallPackage(package)
-                            } onRefresh: {
-                                refreshPackages()
-                            } onUpdateBomFiles: { updatedBomFiles in
-                                // Update the local BOM files for this package
-                                if let packageIndex = packages.firstIndex(where: { $0.packageId == package.packageId }) {
-                                    packages[packageIndex].bomFiles = updatedBomFiles
-                                }
-                            }
-                            .onAppear {
-                                loadBOMFilesIfNeeded(for: package.packageId)
-                            }
-                        }
-                    }
-                }
-                .scrollIndicators(scrollIndicators ? .automatic : .never)
             }
-
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .padding([.horizontal], 20)
+        .padding(.horizontal, 20)
+        .onChange(of: selection?.id) { id in
+            guard id == nil else { return }
+            selectedPackage = nil
+            showingDetails = false
+        }
+        .confirmationDialog(
+            Text(verbatim: pendingForget?.identityLabel ?? ""),
+            isPresented: Binding(get: { pendingForget != nil }, set: { if !$0 { pendingForget = nil } }),
+            titleVisibility: .visible,
+            presenting: pendingForget
+        ) { package in
+            Button("Forget", role: .destructive) { forgetPackage(package) }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text("Remove package from system records (does not delete files)")
+        }
         .onAppear {
             if packages.isEmpty {
                 refreshPackages()
@@ -235,167 +239,236 @@ struct PackageView: View {
             // Refresh packages
             refreshPackages()
         }
-        .toolbarBackground(.hidden, for: .windowToolbar)
         .toolbar {
-            TahoeToolbarItem(placement: .navigation) {
-                VStack(alignment: .leading) {
-                    Text("Package Manager")
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-                        .font(.title2)
-                        .fontWeight(.bold)
-                    Text("Manage packages installed via macOS Installer")
-                        .font(.callout)
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                }
-            }
-
-            ToolbarItem { Spacer() }
-
-            TahoeToolbarItem(isGroup: true) {
-                Button {
-                    withAnimation(.spring(response: 0.4, dampingFraction: 0.8)) {
-                        consoleManager.showConsole.toggle()
-                    }
-                } label: {
-                    Label("Console", systemImage: consoleManager.showConsole ? "terminal.fill" : "terminal")
-                }
-                .help("Toggle console output")
-                
+            ToolbarItemGroup(placement: .primaryAction) {
                 Menu {
-                    ForEach(PackageSortOption.allCases, id: \.self) { option in
-                        Button {
-                            sortOption = option
-                        } label: {
-                            Label(option.displayName, systemImage: option.systemImage)
+                    Picker("Sort By", selection: Binding(get: { sortOption }, set: { sortOrder = [$0.comparator] })) {
+                        ForEach(PackageSortOption.allCases, id: \.self) { option in
+                            Label(option.displayName, systemImage: option.systemImage).tag(option)
                         }
                     }
+                    .pickerStyle(.inline)
                 } label: {
                     Label(sortOption.displayName, systemImage: sortOption.systemImage)
                 }
                 .labelStyle(.titleAndIcon)
-                .menuIndicator(.hidden)
+                .help("Sort By")
 
                 Button {
                     refreshPackages()
                 } label: {
-                    Label("Refresh", systemImage: "arrow.counterclockwise")
+                    Label("Refresh", systemImage: "arrow.clockwise")
                 }
+                .help("Refresh")
                 .disabled(isLoading)
-
-
             }
-
+            WindowPanels()
         }
     }
 
-    private func toggleExpansion(for packageId: String) {
-        if expandedPackages.contains(packageId) {
-            expandedPackages.remove(packageId)
-        } else {
-            expandedPackages.insert(packageId)
+    private func packageTable(_ visible: [PackageInfo]) -> some View {
+        Table(visible, selection: $selectedPackage, sortOrder: $sortOrder) {
+            TableColumn("Name", value: \.displayName) { package in
+                PackageNameCell(package: package, selected: selectedPackage == package.id,
+                                idFirst: sortOrder.first?.keyPath == \PackageInfo.packageId)
+            }
+            .width(min: 168, ideal: 200)
+
+            TableColumn("Version", value: \.version) { package in
+                Text(verbatim: package.version.isEmpty ? "—" : package.version)
+                    .lineLimit(1).truncationMode(.middle)
+                    .help(Text(verbatim: package.version))
+            }
+            .width(min: 58, ideal: 78, max: 220)
+
+            TableColumn("Install Date", value: \.installTimestamp) { package in
+                PackageDateCell(package: package, selected: selectedPackage == package.id)
+            }
+            .width(min: 96, ideal: 110, max: 240)
+
+            TableColumn("Size", value: \.totalSizeFromBOM) { package in
+                Text(verbatim: package.sizeLabel)
+                    .monospacedDigit().lineLimit(1)
+                    .help(Text(verbatim: package.sizeLabel))
+            }
+            .width(min: 68, ideal: 82, max: 160)
+
+            TableColumn("Files", value: \.totalFilesInBOM) { package in
+                Text(verbatim: package.fileCountLabel)
+                    .monospacedDigit().lineLimit(1)
+                    .help(Text(verbatim: package.fileCountLabel))
+            }
+            .width(min: 48, ideal: 59, max: 130)
+
+            TableColumn("Actions") { package in
+                packageControls(package)
+            }
+            .width(min: 60, ideal: 68, max: 100)
         }
-    }
-    
-    private func loadBOMFilesIfNeeded(for packageId: String) {
-        // Find the package and check if BOM files are already loaded
-        guard let packageIndex = packages.firstIndex(where: { $0.packageId == packageId }),
-              !packages[packageIndex].bomFilesLoaded else {
-            return
-        }
-        
-        Task {
-            let bomFiles = await loadBOMFiles(for: packageId)
-            
-            await MainActor.run {
-                if packageIndex < packages.count {
-                    packages[packageIndex].bomFiles = bomFiles
-                    packages[packageIndex].bomFilesLoaded = true
-                }
+        .tableStyle(.inset(alternatesRowBackgrounds: true))
+        .scrollIndicators(scrollIndicators ? .automatic : .never)
+        .focused($tableFocused)
+        .contextMenu(forSelectionType: PackageInfo.ID.self) { ids in
+            if let id = ids.first, let package = visible.first(where: { $0.id == id }) {
+                Button("Show Details") { showDetails(for: package) }
+                Divider()
+                packageActions(package)
+            }
+        } primaryAction: { ids in
+            if let id = ids.first, let package = visible.first(where: { $0.id == id }) {
+                showDetails(for: package)
             }
         }
     }
-    
-    private func loadBOMFiles(for packageId: String) async -> [String] {
-        return await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                if #available(macOS 10.5, *) {
-                    // Find the package by ID
-                    guard let package = self.packages.first(where: { $0.packageId == packageId }) else {
-                        continuation.resume(returning: [])
-                        return
-                    }
 
-                    // Get all receipts to find the one matching this package ID
-                    let receipts = PKGManager.getAllPackages(volume: "/")
-                    guard let receipt = receipts.first(where: { ($0.packageIdentifier() as? String) == packageId }) else {
-                        continuation.resume(returning: [])
-                        return
-                    }
+    private func showDetails(for package: PackageInfo) {
+        selectedPackage = package.id
+        showingDetails = true
+    }
 
-                    // Use PKG API to get files from BOM
-                    let files = PKGManager.getPackageFiles(receipt: receipt, installLocation: package.installLocation)
-
-                    // Filter out app bundle internals, keep only top-level .app paths
-                    let filteredFiles = filterAppBundleInternals(files)
-
-                    continuation.resume(returning: filteredFiles)
+    private func packageControls(_ package: PackageInfo) -> some View {
+        let open = showingDetails && selectedPackage == package.id
+        return HStack(spacing: 10) {
+            Button {
+                if open {
+                    showingDetails = false
                 } else {
-                    // Fallback for older macOS
-                    continuation.resume(returning: [])
+                    showDetails(for: package)
                 }
+            } label: {
+                Label(open ? LocalizedStringKey("Hide details") : "Details", systemImage: open ? "info.circle.fill" : "info.circle")
+                    .labelStyle(.iconOnly)
             }
+            .buttonStyle(.borderless)
+            .help(open ? LocalizedStringKey("Hide details") : "Show file details")
+            .accessibilityValue(Text(verbatim: package.identityLabel))
+
+            Menu {
+                packageActions(package)
+            } label: {
+                Label("More", systemImage: "ellipsis.circle")
+                    .labelStyle(.iconOnly)
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help("More")
+            .accessibilityValue(Text(verbatim: package.identityLabel))
         }
+        .font(.title3)
+        .disabled(appState.isMovingToTrash || uninstallSheetWindow != nil)
+    }
+
+    @ViewBuilder
+    private func packageActions(_ package: PackageInfo) -> some View {
+        if package.readOnly {
+            Label("System receipt · Read only", systemImage: "lock")
+        } else {
+            Button("Uninstall", role: .destructive) { uninstallPackage(package) }
+                .help("Review package files before moving them to the Trash.")
+                .disabled(appState.isMovingToTrash || uninstallSheetWindow != nil)
+            Divider()
+            Button("Forget", role: .destructive) { pendingForget = package }
+                .help("Remove package from system records (does not delete files)")
+                .disabled(appState.isMovingToTrash || uninstallSheetWindow != nil)
+        }
+    }
+
+    private func packageDetails(_ package: PackageInfo) -> some View {
+        PackageDetailsView(package: package, receiptUnavailable: unreadableReceipts.contains(package.id)) {
+            showingDetails = false
+            tableFocused = true
+        } onRefresh: {
+            refreshPackages()
+        } isCurrent: {
+            packages.contains(where: { $0 == package })
+        }
+        .task(id: package.id) {
+            _ = await packageWithFiles(package)
+        }
+    }
+
+    // Only expand receipts when a user requests details or starts an action.
+    // Share work across a details pane and a sheet for the same receipt.
+    private func packageWithFiles(_ package: PackageInfo) async -> PackageInfo? {
+        guard let current = packages.first(where: { $0.id == package.id }) else { return nil }
+        if current.bomFilesLoaded { return current }
+        let request = loadingReceipts[current.id] ?? Task { await loadBOMFiles(for: current) }
+        loadingReceipts[current.id] = request
+        let files = await request.value
+        loadingReceipts[current.id] = nil
+        guard let index = packages.firstIndex(where: { $0.id == current.id }) else { return nil }
+        guard let files else {
+            unreadableReceipts.insert(current.id)
+            return nil
+        }
+        unreadableReceipts.remove(current.id)
+        if !packages[index].bomFilesLoaded {
+            packages[index].bomFiles = files
+            packages[index].bomFilesLoaded = true
+        }
+        return packages[index]
+    }
+
+    private func loadBOMFiles(for package: PackageInfo) async -> [String]? {
+        let result = await Task.detached(priority: .userInitiated) { () -> ([String], Int64, Int)? in
+            guard let receipt = PKGManager.current(package),
+                  let paths = PKGManager.readPackageFiles(receipt: receipt, installLocation: receipt.location) else {
+                return nil
+            }
+            let counts = PKGManager.getBOMInfo(for: receipt)
+            return (paths, counts?.totalSize ?? 0, counts?.fileCount ?? 0)
+        }.value
+        guard let result, let index = packages.firstIndex(where: { $0.id == package.id }) else { return nil }
+        packages[index].totalSizeFromBOM = result.1
+        packages[index].totalFilesInBOM = result.2
+        return result.0
+    }
+
+    private func reportMissingReceipt() {
+        showCustomAlert(title: String(localized: "Removal Failed"),
+                        message: String(localized: "The package file list is unavailable or has changed. Refresh and try again."),
+                        style: .warning)
     }
 
     private func refreshPackages() {
+        guard !isLoading, !appState.isMovingToTrash, uninstallSheetWindow == nil else { return }
         GlobalConsoleManager.shared.appendOutput("Refreshing packages...\n", source: CurrentPage.packages.title)
         isLoading = true
         packages = []
-        packageIds = []
+        receiptReadFailed = false
+        unreadableReceipts.removeAll()
 
         Task {
-            let loadedPackages = await loadPackagesFromPKGAPI()
-
-            await MainActor.run {
-                self.packages = loadedPackages
-                self.packageIds = loadedPackages.map { $0.packageId }
-                self.lastRefreshDate = Date()
-                self.isLoading = false
-                GlobalConsoleManager.shared.appendOutput("✓ Loaded \(loadedPackages.count) packages\n", source: CurrentPage.packages.title)
-            }
+            let (loaded, incomplete) = await Task.detached(priority: .userInitiated) {
+                let catalog = ReceiptCatalog()
+                let records = catalog.records.compactMap { PKGManager.getPackageInfo(from: $0) }
+                return (records, catalog.skipped > 0 || records.count != catalog.records.count)
+            }.value
+            packages = loaded
+            receiptReadFailed = incomplete
+            lastRefreshDate = Date()
+            isLoading = false
         }
     }
 
-    private func loadPackagesFromPKGAPI() async -> [PackageInfo] {
-        return await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                if #available(macOS 10.5, *) {
-                    // Use private PKG API to get all receipts
-                    let receipts = PKGManager.getAllPackages(volume: "/")
-
-                    // Convert receipts to PackageInfo objects
-                    let packages = receipts.compactMap { receipt in
-                        PKGManager.getPackageInfo(from: receipt)
-                    }
-
-                    continuation.resume(returning: packages)
-                } else {
-                    // Fallback for older macOS (shouldn't happen)
-                    continuation.resume(returning: [])
-                }
-            }
-        }
-    }
-    
-    
     private func forgetPackage(_ package: PackageInfo) {
+        guard !package.readOnly, !appState.isMovingToTrash, !UndoHistoryManager.shared.isRestoring,
+              uninstallSheetWindow == nil, packages.contains(where: { $0.id == package.id }) else { return }
+        appState.isMovingToTrash = true
         GlobalConsoleManager.shared.appendOutput("Starting forget operation for \(package.displayName)...\n", source: CurrentPage.packages.title)
-        Task {
-            await performPackageForget(package)
+        Task { @MainActor in
+            defer { appState.isMovingToTrash = false }
+            guard let receipt = await packageWithFiles(package) else {
+                reportMissingReceipt()
+                return
+            }
+            await performPackageForget(receipt)
         }
     }
 
     private func uninstallPackage(_ package: PackageInfo) {
+        guard !package.readOnly else { return }
         GlobalConsoleManager.shared.appendOutput("Starting uninstall operation for \(package.displayName)...\n", source: CurrentPage.packages.title)
         Task {
             await prepareUninstall(package)
@@ -403,63 +476,32 @@ struct PackageView: View {
     }
 
     private func performPackageForget(_ package: PackageInfo) async {
-        let success = await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-
-                // Check if app bundle still exists in common locations
-                let appBundleName = self.extractAppBundleName(from: package.bomFiles)
-                if let bundleName = appBundleName {
-                    let commonAppPaths = [
-                        "/Applications/\(bundleName)",
-                        "/System/Applications/\(bundleName)",
-                        "~/Applications/\(bundleName)".expandingTildeInPath
-                    ]
-
-                    for appPath in commonAppPaths {
-                        if FileManager.default.fileExists(atPath: appPath) {
-                            DispatchQueue.main.async {
-                                showCustomAlert(
-                                    title: "App Bundle Still Exists",
-                                    message: "The app '\(bundleName)' still exists in \(appPath). Please use the Apps tab to fully remove the app and its related files first, then return here to forget the package.",
-                                    style: .warning
-                                )
-                            }
-                            continuation.resume(returning: false)
-                            return
-                        }
-                    }
-                }
-
-                // Get receipt file paths to delete directly (no shell command needed)
-                let receiptPaths = package.receiptStoragePaths
-
-                if receiptPaths.isEmpty {
-//                    printOS("⚠️ No receipt paths found for package \(package.packageName)")
-                    continuation.resume(returning: false)
-                    return
-                }
-
-                // Use FileManagerUndo to safely delete receipt files to trash
-                let receiptURLs = receiptPaths.map { URL(fileURLWithPath: $0) }
-                let success = FileManagerUndo.shared.deleteFiles(at: receiptURLs, bundleName: "PKG-\(package.packageName)")
-
-                if !success {
-                    printOS("Failed to forget package.")
-                }
-
-                continuation.resume(returning: success)
+        let files = package.bomFiles
+        let name = extractAppBundleName(from: files)
+        let review = await Task.detached(priority: .userInitiated) { () -> [URL: FileReviewIdentity]? in
+            guard !package.readOnly, let receipt = PKGManager.current(package),
+                  let manifest = PKGManager.readPackageFiles(receipt: receipt, installLocation: receipt.location),
+                  manifest == files else { return nil }
+            if let name {
+                let roots = ["/Applications", "/System/Applications", NSHomeDirectory() + "/Applications"]
+                if roots.contains(where: { FileManager.default.fileExists(atPath: $0 + "/" + name) }) { return nil }
             }
+            return Dictionary(uniqueKeysWithValues: zip(receipt.files, receipt.identities))
+        }.value
+        guard let review, !review.isEmpty else {
+            reportMissingReceipt()
+            return
         }
-
+        let records = Set(review.keys)
+        let moved = await FileManagerUndo.shared.moveReviewedFiles(
+            records, reviewed: review, appName: "PKG-\(package.packageId)",
+            stillReviewing: { packages.contains(package) })
+        let success = moved == records
         await MainActor.run {
             if success {
                 GlobalConsoleManager.shared.appendOutput("✓ Completed forget operation for \(package.displayName)\n", source: CurrentPage.packages.title)
                 // Remove the package from the local array
-                packages.removeAll { $0.packageId == package.packageId }
-                packageIds.removeAll { $0 == package.packageId }
-
-                // Also remove from expanded packages if it was expanded
-                expandedPackages.remove(package.packageId)
+                packages.removeAll { $0.id == package.id }
             } else {
                 showCustomAlert(
                     title: "Forget Failed",
@@ -471,80 +513,68 @@ struct PackageView: View {
     }
 
     private func prepareUninstall(_ package: PackageInfo) async {
-        // Ensure BOM files are loaded before showing the sheet
-        var updatedPackage = package
+        guard uninstallSheetWindow == nil, !appState.isMovingToTrash, !UndoHistoryManager.shared.isRestoring,
+              packages.contains(where: { $0.id == package.id }) else { return }
+        selectedFilesToUninstall = []
+        showUninstallSheet(package: package, snapshot: nil)
+        guard let review = uninstallSheetWindow else { return }
 
-        if !package.bomFilesLoaded {
-            // Show sheet with loading state
-            await MainActor.run {
-                self.packageToUninstall = package
-                self.filesToUninstall = []
-                self.selectedFilesToUninstall = []
-                self.showUninstallSheet(package: package, files: [])
-            }
-
-            // Load BOM files in background
-            let bomFiles = await loadBOMFiles(for: package.packageId)
-
-            // Update package with loaded files
-            await MainActor.run {
-                if let index = packages.firstIndex(where: { $0.packageId == package.packageId }) {
-                    packages[index].bomFiles = bomFiles
-                    packages[index].bomFilesLoaded = true
-                    updatedPackage = packages[index]
-                }
-            }
+        let loaded = await packageWithFiles(package)
+        guard uninstallSheetWindow === review, let owner = review.sheetParent else { return }
+        guard let updatedPackage = loaded else {
+            owner.endSheet(review)
+            uninstallSheetWindow = nil
+            reportMissingReceipt()
+            return
         }
 
-        let (existingFiles, _) = getBomFilesByExistence(for: updatedPackage)
-
-        await MainActor.run {
-            if existingFiles.isEmpty {
-                // Close the sheet if it was open
-                if let sheetWindow = self.uninstallSheetWindow,
-                   let parentWindow = NSApp.keyWindow {
-                    parentWindow.endSheet(sheetWindow)
-                }
-                self.uninstallSheetWindow = nil
-
-                showCustomAlert(
-                    title: "No Files Found",
-                    message: "No files found to uninstall for package '\(package.displayName)'.\n\nWould you like to forget this package? This will remove it from system records only.",
-                    style: .informational,
-                    onOk: {
-                        forgetPackage(package)
-                    }
-                )
-                return
-            }
-
-            // Set all data
-            self.packageToUninstall = updatedPackage
-            self.filesToUninstall = existingFiles
-            self.selectedFilesToUninstall = Set(existingFiles) // All checked by default
-
-            // Show the sheet
-            self.showUninstallSheet(package: updatedPackage, files: existingFiles)
+        // Both receipt lookup and path inspection can outlive a cancelled sheet.
+        let snapshot = await PackageFileReview.load(updatedPackage, includeReceipts: true)
+        guard uninstallSheetWindow === review, let parent = review.sheetParent else { return }
+        if snapshot.files.isEmpty {
+            parent.endSheet(review)
+            uninstallSheetWindow = nil
+            showCustomAlert(
+                title: "No Files Found",
+                message: "No files found to uninstall for package '\(package.displayName)'.\n\nWould you like to forget this package? This will remove it from system records only.",
+                style: .informational,
+                onOk: { forgetPackage(updatedPackage) }
+            )
+            return
         }
+        selectedFilesToUninstall = snapshot.verified
+        showUninstallSheet(package: updatedPackage, snapshot: snapshot)
     }
 
-    private func showUninstallSheet(package: PackageInfo, files: [String]) {
-        guard let parentWindow = NSApp.keyWindow ?? NSApp.windows.first(where: { $0.isVisible }) else {
+    private func showUninstallSheet(package: PackageInfo, snapshot: PackageFileReview?) {
+        guard let parentWindow = uninstallSheetWindow?.sheetParent ?? NSApp.keyWindow else {
             return
         }
 
         // Create the SwiftUI view
         let contentView = PackageUninstallSheet(
             package: package,
-            files: files,
+            snapshot: snapshot,
             selectedFiles: $selectedFilesToUninstall,
             onConfirm: {
-                if let sheetWindow = self.uninstallSheetWindow {
-                    parentWindow.endSheet(sheetWindow)
-                }
-                self.uninstallSheetWindow = nil
-                Task {
-                    await performFullUninstall(package, selectedFiles: Array(self.selectedFilesToUninstall))
+                let selection = selectedFilesToUninstall
+                guard let snapshot, snapshot.canUninstall, !selection.isEmpty,
+                      selection.isSubset(of: snapshot.verified), !snapshot.includesUncheckedFiles(selection),
+                      let sheet = uninstallSheetWindow, sheet.sheetParent === parentWindow,
+                      !appState.isMovingToTrash, !UndoHistoryManager.shared.isRestoring else { return }
+                parentWindow.endSheet(sheet)
+                uninstallSheetWindow = nil
+                appState.isMovingToTrash = true
+                Task { @MainActor in
+                    let success = await snapshot.remove(selection, from: package, uninstall: true) {
+                        packages.contains(where: { $0 == package })
+                    }
+                    appState.isMovingToTrash = false
+                    if success, snapshot.completesPackage(selection) {
+                        packages.removeAll { $0.id == package.id }
+                    } else {
+                        refreshPackages()
+                    }
                 }
             },
             onCancel: {
@@ -571,76 +601,16 @@ struct PackageView: View {
             backing: .buffered,
             defer: false
         )
-        sheetWindow.title = "Uninstall Package"
+        sheetWindow.identifier = .packageReview
+        sheetWindow.title = String(localized: "Uninstall Package")
         sheetWindow.contentViewController = hostingController
         sheetWindow.isReleasedWhenClosed = false
 
-        // Present as sheet
-        parentWindow.beginSheet(sheetWindow)
-
         self.uninstallSheetWindow = sheetWindow
-    }
-
-    private func performFullUninstall(_ package: PackageInfo, selectedFiles: [String]) async {
-        // Step 1: Delete BOM files using FileManagerUndo (moves to Trash with undo support)
-        let bomFilesSuccess = await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                if selectedFiles.isEmpty {
-                    continuation.resume(returning: true)
-                    return
-                }
-
-                // Convert file paths to URLs
-                let urls = selectedFiles.map { URL(fileURLWithPath: $0) }
-
-                // Use FileManagerUndo to move files to Trash (supports undo)
-                let bundleName = "Package - \(package.displayName)"
-                let success = FileManagerUndo.shared.deleteFiles(at: urls, bundleName: bundleName)
-
-                continuation.resume(returning: success)
-            }
-        }
-
-        // Step 2: Delete receipt files (must use privileged commands as they're system files)
-        let receiptsSuccess = await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                let receiptPaths = package.receiptStoragePaths
-
-                guard !receiptPaths.isEmpty else {
-                    continuation.resume(returning: true)
-                    return
-                }
-
-                // Use FileManagerUndo to safely delete receipt files to trash
-                let receiptURLs = receiptPaths.map { URL(fileURLWithPath: $0) }
-                let success = FileManagerUndo.shared.deleteFiles(at: receiptURLs, bundleName: "PKG-\(package.packageId)")
-
-                continuation.resume(returning: success)
-            }
-        }
-
-        await MainActor.run {
-            if bomFilesSuccess && receiptsSuccess {
-                // Remove the package from the local array
-                packages.removeAll { $0.packageId == package.packageId }
-                packageIds.removeAll { $0 == package.packageId }
-
-                // Also remove from expanded packages if it was expanded
-                expandedPackages.remove(package.packageId)
-            } else {
-                var message = "Failed to fully uninstall package '\(package.displayName)'."
-                if !bomFilesSuccess {
-                    message += " Some files could not be deleted."
-                }
-                if !receiptsSuccess {
-                    message += " Receipt files could not be removed."
-                }
-
-                showCustomAlert(
-                    title: "Uninstall Failed",
-                    message: message,
-                    style: .critical
-                )
+        parentWindow.beginSheet(sheetWindow) { [weak sheetWindow] _ in
+            // The window's standard close command can also end a sheet.
+            if self.uninstallSheetWindow === sheetWindow {
+                self.uninstallSheetWindow = nil
             }
         }
     }
@@ -663,968 +633,504 @@ struct PackageView: View {
 }
 
 
-struct PackageRowView: View {
-    @Environment(\.colorScheme) var colorScheme
+private struct PackageNameCell: View {
     let package: PackageInfo
-    let isExpanded: Bool
-    let sortOption: PackageSortOption
-    let onToggleExpansion: () -> Void
-    let onForget: () -> Void
-    let onUninstall: () -> Void
-    let onRefresh: () -> Void
-    let onUpdateBomFiles: ([String]) -> Void
-    @State private var isPerformingAction = false
-    @State private var isHovered = false
-    @AppStorage("settings.interface.scrollIndicators") private var scrollIndicators: Bool = false
-    
+    let selected: Bool
+    let idFirst: Bool
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            
-            // Main package info row
-            HStack(alignment: .top, spacing: 12) {
-                
-                // Package icon and type indicator
-                VStack(spacing: 4) {
-                    ZStack {
-                        Circle()
-                            .fill(packageColor.opacity(0.2))
-                            .frame(width: 32, height: 32)
-                        
-                        Image(systemName: "shippingbox.fill")
-                            .font(.system(size: 14, weight: .medium))
-                            .foregroundStyle(packageColor)
-                    }
-                }
-                
-                // Package details
-                VStack(alignment: .leading, spacing: 6) {
-                    
-                    HStack(alignment: .center, spacing: 8) {
-                        if sortOption == .packageId {
-                            Text(package.packageId)
-                                .font(.headline)
-                                .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-                                .lineLimit(1)
-                        } else {
-                            Text(package.displayName)
-                                .font(.headline)
-                                .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-                                .lineLimit(1)
-                        }
-
-                        // Security badge
-                        if package.isSecure {
-                            HStack(spacing: 2) {
-                                Image(systemName: "lock.fill")
-                                    .font(.caption2)
-                                Text("Secure")
-                                    .font(.caption2)
-                            }
-                            .foregroundStyle(.green)
-                            .help("This package is signed and verified. The package was cryptographically signed by the developer and its integrity has been verified.")
-                        } else {
-                            HStack(spacing: 2) {
-                                Image(systemName: "exclamationmark.triangle")
-                                    .font(.caption2)
-                                Text("Unsigned")
-                                    .font(.caption2)
-                            }
-                            .foregroundStyle(.orange)
-                            .help("This package is unsigned or unverified. The package was not cryptographically signed, or its signature could not be verified.")
-                        }
-
-                        Spacer()
-                    }
-                    
-                    // Package details
-                    VStack(alignment: .leading, spacing: 4) {
-                        if sortOption == .packageId {
-                            Text("Name: \(package.displayName)")
-                                .font(.caption)
-                                .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                        } else {
-                            Text("ID: \(package.packageId)")
-                                .font(.caption)
-                                .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                        }
-
-                        // Version, file count, size
-                        HStack {
-                            Text("Version: \(package.version)")
-                                .font(.caption)
-                                .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-
-                            if package.totalFilesInBOM > 0 {
-                                Text(verbatim: "•")
-                                    .font(.caption)
-                                    .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-
-                                Text("\(package.totalFilesInBOM) files")
-                                    .font(.caption)
-                                    .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                            }
-
-                            if package.totalSizeFromBOM > 0 {
-                                Text(verbatim: "•")
-                                    .font(.caption)
-                                    .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-
-                                Text(formatBytes(package.totalSizeFromBOM))
-                                    .font(.caption)
-                                    .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                            }
-
-                            Spacer()
-                        }
-
-                        // Package groups
-                        HStack(spacing: 6) {
-                            if !package.packageGroups.isEmpty {
-                                ForEach(package.packageGroups.prefix(3), id: \.self) { group in
-                                    Text(formatGroupName(group))
-                                        .font(.caption2)
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 2)
-                                        .background(Color.blue.opacity(0.2))
-                                        .foregroundStyle(Color.blue)
-                                        .cornerRadius(4)
-                                }
-
-                                if package.packageGroups.count > 3 {
-                                    Text(verbatim: "+\(package.packageGroups.count - 3)")
-                                        .font(.caption2)
-                                        .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                                }
-                            }
-
-                            Spacer()
-                        }
-                        
-                        // Install date
-                        if !package.installDate.isEmpty {
-                            HStack {
-                                Text("Installed:")
-                                    .font(.caption)
-                                    .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                                
-                                Text(formatInstallDate(package.installDate))
-                                    .font(.caption)
-                                    .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                                
-                                Spacer()
-                            }
-                        }
-                        
-                        // Install location (if not default)
-                        if !package.installLocation.isEmpty && package.installLocation != "/" {
-                            HStack {
-                                Text("Location:")
-                                    .font(.caption)
-                                    .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                                
-                                Text(package.installLocation.hasPrefix("/") ? package.installLocation : "/" + package.installLocation)
-                                    .font(.caption)
-                                    .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                                
-                                Spacer()
-                            }
-                        }
-
-                        // Install process (if available)
-                        if !package.installProcessName.isEmpty {
-                            HStack {
-                                Text("Installer:")
-                                    .font(.caption)
-                                    .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                                
-                                Text(package.installProcessName)
-                                    .font(.caption)
-                                    .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                                
-                                Spacer()
-                            }
-                        }
-
-                    }
-                    
-
-                }
-                
-                // Action buttons
-                VStack(spacing: 6) {
-                    HStack(spacing: 10) {
-
-                        Button(isExpanded ? "Close" : "Details") {
-                            onToggleExpansion()
-                        }
-                        .buttonStyle(.borderless)
-                        .controlSize(.mini)
-                        .foregroundStyle(.blue)
-                        .disabled(isPerformingAction)
-                        .help(isExpanded ? "Hide details" : "Show file details")
-
-                        Divider().frame(height: 10)
-
-                        Button("Forget") {
-                            onForget()
-                        }
-                        .buttonStyle(.borderless)
-                        .controlSize(.mini)
-                        .foregroundStyle(.orange)
-                        .disabled(isPerformingAction)
-                        .help("Remove package from system records (does not delete files)")
-
-                        Divider().frame(height: 10)
-
-                        Button("Uninstall") {
-                            onUninstall()
-                        }
-                        .buttonStyle(.borderless)
-                        .controlSize(.mini)
-                        .foregroundStyle(.red)
-                        .disabled(isPerformingAction)
-                        .help("Completely remove package: delete all files, receipts, and forget package")
-                    }
-
-                    if isPerformingAction {
-                        ProgressView()
-                            .scaleEffect(0.7)
-                    }
+        HStack(spacing: 8) {
+            Image(systemName: "shippingbox")
+                .font(.title3)
+                .frame(width: 22)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(verbatim: idFirst ? package.packageId : package.displayName)
+                    .fontWeight(.medium)
+                if package.displayName != package.packageId {
+                    Text(verbatim: idFirst ? package.displayName : package.packageId)
+                        .font(.callout)
+                        .foregroundStyle(selected ? Color.primary : ThemeColors.metadataLabel)
                 }
             }
-            
-            // Expanded details
-            if isExpanded {
-                Divider()
-                
+            .lineLimit(1)
+            .truncationMode(.middle)
+        }
+        .frame(minHeight: 40)
+        .help(Text(verbatim: package.identityLabel))
+    }
+}
+
+private struct PackageDateCell: View {
+    let package: PackageInfo
+    let selected: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(verbatim: package.dateLabel())
+                .monospacedDigit()
+            if !package.installProcessName.isEmpty {
+                Text(verbatim: package.installProcessName)
+                    .font(.callout)
+                    .foregroundStyle(selected ? Color.primary : ThemeColors.metadataLabel)
+            }
+        }
+        .lineLimit(1)
+        .help(Text(verbatim: [package.dateLabel(detailed: true), package.installProcessName]
+            .filter { !$0.isEmpty }.joined(separator: "\n")))
+    }
+}
+
+private struct PackageDetailsView: View {
+    let package: PackageInfo
+    let receiptUnavailable: Bool
+    let onClose: () -> Void
+    let onRefresh: () -> Void
+    let isCurrent: () -> Bool
+    @EnvironmentObject private var appState: AppState
+    @State private var isPerformingAction = false
+    @State private var inspectedFiles: PackageFileReview?
+    @AppStorage("settings.interface.scrollIndicators") private var scrollIndicators: Bool = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(verbatim: package.displayName).font(.headline)
+                    .lineLimit(2).truncationMode(.middle)
+                    .textSelection(.enabled)
+                Spacer()
+                if isPerformingAction { ProgressView().controlSize(.small) }
+                Button(action: onClose) {
+                    Label("Close", systemImage: "xmark.circle")
+                        .labelStyle(.iconOnly)
+                }
+                .buttonStyle(.borderless)
+                .help("Hide details")
+            }
+            ScrollView {
                 VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 0) {
+                    receiptDetails
+                    Divider()
+                    fileHeader
+                    contents
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .scrollIndicators(scrollIndicators ? .automatic : .never)
+        }
+        .padding(.vertical, 10)
+        .padding(.horizontal, 8)
+        .task(id: package) {
+            inspectedFiles = nil
+            guard package.bomFilesLoaded else { return }
+            let files = await PackageFileReview.load(package)
+            guard !Task.isCancelled else { return }
+            inspectedFiles = files
+        }
+    }
 
-                        InfoButton(text: "By default, pkgutil shows all file paths from the package which might include system paths like /Library/Application Support, /usr/local, etc. and even files that are already deleted from the system.\n\nThis list of BOM files is filtered as follows:\n- Shows directories that are not system directories. \n- Doesn't show files that are duplicated by listing out all contents of parent directories.\n- Doesn't show files that are already deleted.")
-
-                        Text("Bill of Materials")
-                            .font(.headline)
-                            .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-                            .padding(.horizontal, 5)
-
-                        if package.bomFilesLoaded {
-                            let (existingFiles, _) = getBomFilesByExistence(for: package)
-                            let count = existingFiles.count
-                            
-                            Text("\(count) valid \(count == 1 ? "file" : "files") found")
-                                .font(.caption2)
-                                .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-
-                            Spacer()
-
-                            if count > 1 {
-                                Button("Remove All") {
-                                    removeAllBomFiles()
-                                }
-                                .buttonStyle(.borderless)
-                                .controlSize(.mini)
-                                .foregroundStyle(.red)
-                                .disabled(isPerformingAction)
-                                .help("Delete all remaining package files")
-                            }
+    private var receiptDetails: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            if package.displayName != package.packageId {
+                Text(verbatim: package.packageId)
+            }
+            HStack {
+                Text("Receipt Path:").foregroundStyle(.secondary)
+                Text(verbatim: package.receiptPath)
+            }
+            if !package.installLocation.isEmpty {
+                HStack {
+                    Text("Install Location:").foregroundStyle(.secondary)
+                    Text(verbatim: package.installLocation.hasPrefix("/") ? package.installLocation : "/" + package.installLocation)
+                }
+            }
+            DisclosureGroup("Details") {
+                VStack(alignment: .leading, spacing: 6) {
+                    if !package.version.isEmpty { Text("Version: \(package.version)") }
+                    if !package.installDate.isEmpty {
+                        HStack {
+                            Text("Install Date").foregroundStyle(.secondary)
+                            Text(verbatim: package.dateLabel(detailed: true))
                         }
-
-
-
                     }
-                    
-                    // Additional info (if available)
+                    if !package.installProcessName.isEmpty {
+                        HStack {
+                            Text("Installer:").foregroundStyle(.secondary)
+                            Text(verbatim: package.installProcessName)
+                        }
+                    }
+                    if !package.packageGroups.isEmpty {
+                        HStack(alignment: .top) {
+                            Text("Package Groups").foregroundStyle(.secondary)
+                            Text(verbatim: package.packageGroups.joined(separator: "\n"))
+                        }
+                    }
                     if !package.additionalInfo.isEmpty {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("Additional Info:")
-                                .font(.caption)
-                                .fontWeight(.semibold)
-                                .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-                            Text(package.additionalInfo)
-                                .font(.caption)
-                                .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                        }
-                        .padding(8)
-                        .background(ThemeColors.shared(for: colorScheme).secondaryBG.opacity(0.3))
-                        .cornerRadius(6)
-                    }
-
-                    // Receipt information
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack {
-                            Text("Receipt Path:")
-                                .font(.caption)
-                                .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-
-                            Text(package.receiptPath)
-                                .font(.caption)
-                                .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-
-                            Spacer()
-                        }
-
-                        if !package.installLocation.isEmpty {
-                            HStack {
-                                Text("Install Location:")
-                                    .font(.caption)
-                                    .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-
-                                Text(package.installLocation.hasPrefix("/") ? package.installLocation : "/" + package.installLocation)
-                                    .font(.caption)
-                                    .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-
-                                Spacer()
-                            }
+                        HStack(alignment: .top) {
+                            Text("Additional Info:").foregroundStyle(.secondary)
+                            Text(verbatim: package.additionalInfo)
                         }
                     }
-
-                    // Receipt storage paths (collapsible)
+                    if package.readOnly {
+                        Label("System receipt · Read only", systemImage: "lock")
+                    }
                     if package.receiptStoragePaths.count > 1 {
-                        DisclosureGroup {
-                            VStack(alignment: .leading, spacing: 2) {
-                                ForEach(package.receiptStoragePaths, id: \.self) { path in
-                                    Text(path)
-                                        .font(.caption2)
-                                        .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                }
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.leading, 8)
-                            .padding(.top, 4)
-                        } label: {
-                            Text("Receipt Storage Paths (\(package.receiptStoragePaths.count))")
-                                .font(.caption)
-                                .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                        }
-                        .padding(.bottom, 8)
+                        Text("Receipt Storage Paths (\(package.receiptStoragePaths.count))")
+                            .foregroundStyle(.secondary)
+                        Text(verbatim: package.receiptStoragePaths.joined(separator: "\n"))
                     }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.leading, 16)
+                .padding(.top, 4)
+            }
+        }
+        .textSelection(.enabled)
+    }
 
-                    if !package.bomFilesLoaded {
-                        HStack {
-                            ProgressView()
-                                .scaleEffect(0.8)
-                            Text("Loading files...")
-                                .font(.caption)
-                                .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                        }
-                        .frame(height: 40)
-                    } else {
-                        let (existingFiles, _) = getBomFilesByExistence(for: package)
-                        
-                        if existingFiles.isEmpty {
-                            VStack(alignment: .leading, spacing: 8) {
-                                Text("All valid package files from the BOM list have been removed. You may Forget this package.")
-                                    .font(.caption2)
-                                    .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                                    .opacity(0.8)
-                            }
-                            .frame(height: 60)
-                            .padding(.horizontal, 8)
-                        } else {
-                            ScrollView {
-                                LazyVStack(alignment: .leading, spacing: 4) {
-                                    ForEach(Array(existingFiles.enumerated()), id: \.offset) { index, file in
-                                        BomFileRowView(
-                                            file: file,
-                                            exists: true,
-                                            index: index,
-                                            colorScheme: colorScheme,
-                                            onView: { openFileInFinder(file) },
-                                            onRemove: { removeFile(file, from: package) }
-                                        )
-                                    }
-                                }
-                            }
-                            .frame(maxHeight: 200)
-                            .scrollIndicators(scrollIndicators ? .automatic : .never)
-                            .background(ThemeColors.shared(for: colorScheme).secondaryBG.opacity(0.5))
-                            .cornerRadius(6)
-                        }
+    private var fileHeader: some View {
+        HStack {
+            InfoButton(text: String(localized: "Only existing files and recognized bundles are listed. Shared folders and symbolic links are skipped."))
+            Text("Bill of Materials").font(.headline)
+            if let inspectedFiles {
+                let count = inspectedFiles.files.count
+                Text(count == 1 ? LocalizedStringKey("1 file") : "\(count) files")
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if count > 1 && !package.readOnly {
+                    Button("Remove All", role: .destructive) {
+                        removeBomFiles(inspectedFiles.verified, review: inspectedFiles)
                     }
+                    .disabled(isPerformingAction || appState.isMovingToTrash || !inspectedFiles.canUninstall)
+                    .help("Delete all remaining package files")
                 }
             }
         }
-        .padding()
-        .background(
-            RoundedRectangle(cornerRadius: 8)
-                .fill(isHovered ? 
-                    ThemeColors.shared(for: colorScheme).secondaryBG.opacity(0.8) :
-                    ThemeColors.shared(for: colorScheme).secondaryBG
-                )
-        )
-        .onTapGesture {
-            onToggleExpansion()
-        }
-        .onHover { hovering in
-            withAnimation(.easeInOut(duration: 0.2)) {
-                isHovered = hovering
+    }
+
+    @ViewBuilder private var contents: some View {
+        if receiptUnavailable {
+            HStack {
+                Label("The package file list is unavailable or has changed. Refresh and try again.",
+                      systemImage: "exclamationmark.triangle")
+                Spacer()
+                Button("Refresh", action: onRefresh)
+            }
+        } else if let inspectedFiles {
+            if !inspectedFiles.canUninstall {
+                Label("Some files could not be verified. Refresh the list before removing them.",
+                      systemImage: "exclamationmark.triangle")
+            }
+            if inspectedFiles.files.isEmpty {
+                Text("No matching files")
+            } else {
+                LazyVStack(alignment: .leading, spacing: 4) {
+                    ForEach(inspectedFiles.files, id: \.self) { file in
+                        BomFileRowView(
+                            file: file,
+                            onView: { openFileInFinder(file) },
+                            canRemove: !package.readOnly && inspectedFiles.verified.contains(file) && !isPerformingAction
+                                && !appState.isMovingToTrash && !inspectedFiles.includesUncheckedFiles([file]),
+                            onRemove: { removeBomFiles([file], review: inspectedFiles) }
+                        )
+                    }
+                }
+            }
+        } else {
+            HStack {
+                ProgressView().controlSize(.small)
+                Text("Loading files...")
             }
         }
     }
-    
-    private var packageColor: Color {
-        return .green
-    }
 
-    private func formatInstallDate(_ dateString: String) -> String {
-        // Parse the install date format from pkgutil
-        if let timestamp = Double(dateString) {
-            let date = Date(timeIntervalSince1970: timestamp)
-            let formatter = DateFormatter()
-            formatter.dateStyle = .medium
-            formatter.timeStyle = .short
-            return formatter.string(from: date)
-        } else {
-            return dateString
-        }
-    }
-
-    private func formatBytes(_ bytes: Int64) -> String {
-        let formatter = ByteCountFormatter()
-        formatter.allowedUnits = [.useAll]
-        formatter.countStyle = .file
-        return formatter.string(fromByteCount: bytes)
-    }
-
-    private func formatGroupName(_ group: String) -> String {
-        // Remove common prefixes to make badges more readable
-        let cleanedGroup = group
-            .replacingOccurrences(of: "com.apple.group.", with: "")
-            .replacingOccurrences(of: "com.apple.", with: "")
-
-        return cleanedGroup
-    }
-    
     private func openFileInFinder(_ filePath: String) {
         let url = URL(fileURLWithPath: filePath)
         NSWorkspace.shared.activateFileViewerSelecting([url])
     }
 
-    private func removeFile(_ filePath: String, from package: PackageInfo) {
-        Task {
-            await performFileRemoval(filePath, from: package)
-        }
-    }
-
-    private func performFileRemoval(_ filePath: String, from package: PackageInfo) async {
-        let success = await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                // Use FileManagerUndo to safely delete file to trash
-                let fileURL = URL(fileURLWithPath: filePath)
-                let success = FileManagerUndo.shared.deleteFiles(at: [fileURL], bundleName: "PKG-\(package.packageId)")
-                continuation.resume(returning: success)
-            }
-        }
-        
-        await MainActor.run {
-            if success {
-                // Update BOM files locally using callback
-                let updatedBomFiles = package.bomFiles.filter { $0 != filePath }
-                onUpdateBomFiles(updatedBomFiles)
-            } else {
-                showCustomAlert(
-                    title: "Removal Failed",
-                    message: "Failed to remove '\(filePath)'. The file may require additional permissions or may not exist.",
-                    style: .critical
-                )
-            }
-        }
-    }
-
-    private func removeAllBomFiles() {
-        let filteredFiles = getFilteredBomFiles(for: package)
-        
-        if filteredFiles.isEmpty {
-            showCustomAlert(
-                title: "No Files to Remove",
-                message: "There are no package files remaining on the system to remove.",
-                style: .informational
-            )
-            return
-        }
-        
-        Task {
-            await performBulkFileRemoval(filteredFiles)
-        }
-    }
-
-    private func performBulkFileRemoval(_ filePaths: [String]) async {
-        let success = await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                // Use FileManagerUndo to safely delete files to trash
-                let fileURLs = filePaths.map { URL(fileURLWithPath: $0) }
-                let success = FileManagerUndo.shared.deleteFiles(at: fileURLs, bundleName: "PKG-\(package.packageId)")
-                continuation.resume(returning: success)
-            }
-        }
-        
-        await MainActor.run {
+    private func removeBomFiles(_ selected: Set<String>, review: PackageFileReview) {
+        guard !isPerformingAction, !appState.isMovingToTrash, !UndoHistoryManager.shared.isRestoring,
+              isCurrent(), !selected.isEmpty, selected.isSubset(of: review.verified),
+              !review.includesUncheckedFiles(selected) else { return }
+        isPerformingAction = true
+        appState.isMovingToTrash = true
+        Task { @MainActor in
+            _ = await review.remove(selected, from: package, uninstall: false, stillCurrent: isCurrent)
+            appState.isMovingToTrash = false
             isPerformingAction = false
-            
-            if success {
-                // Update BOM files locally using callback
-                let updatedBomFiles = package.bomFiles.filter { !filePaths.contains($0) }
-                onUpdateBomFiles(updatedBomFiles)
-            } else {
-                showCustomAlert(
-                    title: "Removal Failed",
-                    message: "Failed to remove some or all package files. Some files may require additional permissions or may not exist.",
-                    style: .critical
-                )
+            onRefresh()
+        }
+    }
+}
+
+/// A check can invalidate the list, but it must never add a target to an action.
+private struct PackageFileReview {
+    let files: [String]
+    let verified: Set<String>
+    private let containingFolders: Set<String>
+    private let identities: [URL: FileReviewIdentity]
+    private let receipts: [URL: FileReviewIdentity]?
+
+    var canUninstall: Bool { receipts != nil && verified.count == files.count }
+
+    func completesPackage(_ selection: Set<String>) -> Bool {
+        PackageReviewPaths.completesPackage(selected: selection, verified: verified, total: files.count)
+    }
+
+    static func load(_ package: PackageInfo, includeReceipts: Bool = false) async -> Self {
+        await Task.detached(priority: .userInitiated) {
+            Self(package: package, includeReceipts: includeReceipts)
+        }.value
+    }
+
+    private static func url(_ path: String) -> URL {
+        URL(filePath: ScanPath.key(path), directoryHint: .inferFromPath)
+    }
+
+    private init(package: PackageInfo, includeReceipts: Bool) {
+        files = PackageReviewPaths.existing(in: package.bomFiles, prefix: package.installLocation)
+        let listed = Set(files.map { ScanPath.key($0).lowercased() })
+        var parents = Set<String>()
+        var valid = Set<String>()
+        var checked: [URL: FileReviewIdentity] = [:]
+        for file in files where file.hasPrefix("/") {
+            let url = Self.url(file)
+            var parent = (url.path.lowercased() as NSString).deletingLastPathComponent
+            while !parent.isEmpty, parent != "/" {
+                if listed.contains(parent) { parents.insert(parent) }
+                parent = (parent as NSString).deletingLastPathComponent
             }
+            guard FileReviewSelection.canSelect(url), let identity = FileReviewIdentity(url),
+                  !identity.locked else { continue }
+            valid.insert(file)
+            checked[url] = identity
         }
-    }
-}
-
-private func getFilteredBomFiles(for package: PackageInfo) -> [String] {
-    let (existingFiles, _) = getBomFilesByExistence(for: package)
-    return existingFiles
-}
-
-// Helper function to run shell commands
-private func runDirectShellCommand(command: String) -> (Bool, String) {
-    let task = Process()
-    task.launchPath = "/bin/sh"
-    task.arguments = ["-c", command]
-    
-    let pipe = Pipe()
-    task.standardOutput = pipe
-    task.standardError = pipe
-    
-    task.launch()
-    task.waitUntilExit()
-    
-    let data = pipe.fileHandleForReading.readDataToEndOfFile()
-    let output = String(data: data, encoding: .utf8) ?? ""
-    
-    return (task.terminationStatus == 0, output)
-}
-
-private func runDirectShellCommandWithTimeout(command: String, timeout: TimeInterval) -> (Bool, String) {
-    let task = Process()
-    task.launchPath = "/bin/bash"
-    task.arguments = ["-c", command]
-    
-    let pipe = Pipe()
-    task.standardOutput = pipe
-    task.standardError = pipe
-    
-    task.launch()
-    
-    let group = DispatchGroup()
-    group.enter()
-    
-    var completed = false
-    var result: (Bool, String) = (false, "")
-    
-    DispatchQueue.global().async {
-        task.waitUntilExit()
-        
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        let output = String(data: data, encoding: .utf8) ?? ""
-        
-        if !completed {
-            result = (task.terminationStatus == 0, output)
-        }
-        completed = true
-        group.leave()
-    }
-    
-    let waitResult = group.wait(timeout: .now() + timeout)
-    
-    if waitResult == .timedOut {
-        task.terminate()
-        return (false, "Command timed out")
-    }
-    
-    return result
-}
-
-private func runFastShellCommand(command: String) -> (Bool, String) {
-    let tempFile = "/tmp/pearcleaner_getBOMlist_\(UUID().uuidString)"
-    let redirectedCommand = "\(command) > \"\(tempFile)\" 2>&1"
-    
-    let process = Process()
-    process.executableURL = URL(fileURLWithPath: "/bin/bash")
-    process.arguments = ["-c", redirectedCommand]
-    
-    do {
-        try process.run()
-        process.waitUntilExit()
-        
-        let success = process.terminationStatus == 0
-        
-        let output: String
-        if FileManager.default.fileExists(atPath: tempFile) {
-            output = (try? String(contentsOfFile: tempFile)) ?? ""
-            try? FileManager.default.removeItem(atPath: tempFile)
+        containingFolders = parents
+        verified = valid
+        identities = checked
+        let records = includeReceipts ? Set(package.receiptStoragePaths) : []
+        if records.isEmpty {
+            receipts = [:]
+        } else if records.allSatisfy({ $0.hasPrefix("/") }) {
+            receipts = FileReviewIdentity.capture(Set(records.map(Self.url)))
         } else {
-            output = ""
-        }
-        
-        return (success, output)
-    } catch {
-        try? FileManager.default.removeItem(atPath: tempFile)
-        return (false, "Error: \(error)")
-    }
-}
-
-extension String {
-    var expandingTildeInPath: String {
-        return NSString(string: self).expandingTildeInPath
-    }
-}
-
-private func filterAppBundleInternals(_ files: [String]) -> [String] {
-    var appBundles: Set<String> = []
-    var filteredFiles: [String] = []
-    
-    for file in files {
-        if file.hasSuffix(".app") {
-            appBundles.insert(file)
+            receipts = nil
         }
     }
-    
-    // Filter out files that are inside .app bundles, keep only the .app bundle itself
-    for file in files {
-        var shouldInclude = true
-        
-        for appBundle in appBundles {
-            if file.hasPrefix(appBundle + "/") {
-                shouldInclude = false
-                break
+
+    // Moving a parent directory would also move a deselected child.
+    func includesUncheckedFiles(_ selection: Set<String>) -> Bool {
+        guard !selection.isEmpty && selection.count < files.count else { return false }
+        let selected = Set(selection.map { ScanPath.key($0).lowercased() })
+        guard !selected.isDisjoint(with: containingFolders) else { return false }
+        for file in files where !selection.contains(file) {
+            var path = ScanPath.key(file).lowercased()
+            while path != "/" && !path.isEmpty {
+                if selected.contains(path) { return true }
+                path = (path as NSString).deletingLastPathComponent
             }
         }
-        
-        if shouldInclude {
-            filteredFiles.append(file)
-        }
+        return false
     }
-    
-    return filteredFiles
-}
 
-private func getBomFilesByExistence(for package: PackageInfo) -> (existing: [String], deleted: [String]) {
-    let systemDirectoriesToFilter = [
-        "/Applications", "/Library", "/Library/Application Support", "/Library/Frameworks",
-        "/Library/LaunchAgents", "/Library/LaunchDaemons", "/Library/PreferencePanes",
-        "/Library/PrivilegedHelperTools", "/Library/QuickLook", "/Library/Receipts",
-        "/Library/StartupItems", "/System", "/System/Library", "/root", "/",
-        "/usr", "/usr/bin", "/usr/lib", "/usr/libexec", "/usr/local", "/usr/local/bin",
-        "/usr/local/lib", "/usr/local/share", "/usr/sbin", "/usr/share", "/var",
-        "/var/db", "/var/log", "/private", "/private/etc", "/private/tmp",
-        "/private/var", "/etc", "/tmp", "/opt", "/opt/local", "/opt/local/bin", "/opt/local/lib",
-        // Additional high-risk directories that should NEVER be deleted as parent directories
-        "/Library/Extensions",  // Kernel extensions
-        "/Library/Audio", "/Library/Audio/Plug-Ins", "/Library/Audio/Plug-Ins/HAL",  // Audio plugins
-        "/Library/Audio/Plug-Ins/Components", "/Library/Audio/Plug-Ins/VST", "/Library/Audio/Plug-Ins/VST3",
-        "/Library/Preferences",  // System preferences
-        "/Library/LaunchAgents", "/Library/LaunchDaemons",  // Launch items
-        "/Library/Components"  // System components
-    ]
-    
-    var existingFiles: [String] = []
-    var deletedFiles: [String] = []
-    
-    // Create a list that includes the install location (if not root) plus all BOM files
-    var filesToProcess = package.bomFiles
-    
-    // Add install location to the list if it's meaningful and not a system directory
-    if !package.installLocation.isEmpty && package.installLocation != "/" {
-        var installLocationPath = package.installLocation
-        if !installLocationPath.hasPrefix("/") {
-            installLocationPath = "/" + installLocationPath
-        }
-        
-        if !systemDirectoriesToFilter.contains(installLocationPath) && !filesToProcess.contains(installLocationPath) {
-            filesToProcess.append(installLocationPath)
-        }
+    func matches(_ other: Self) -> Bool {
+        files == other.files && identities == other.identities && receipts == other.receipts
     }
-    
-    for file in filesToProcess {
-        // Filter out system directories themselves (but NOT their children)
-        // e.g., filter "/Library/Extensions" but allow "/Library/Extensions/Foo.kext"
-        if systemDirectoriesToFilter.contains(file) {
-            continue
+
+    @MainActor
+    func remove(_ selected: Set<String>, from package: PackageInfo, uninstall: Bool,
+                stillCurrent: () -> Bool) async -> Bool {
+        guard !package.readOnly, !selected.isEmpty, selected.isSubset(of: verified), !includesUncheckedFiles(selected),
+              let receipts, !uninstall || canUninstall else { return false }
+        let unchanged = await Task.detached(priority: .userInitiated) {
+            guard let receipt = PKGManager.current(package),
+                  let files = PKGManager.readPackageFiles(receipt: receipt, installLocation: receipt.location) else { return false }
+            return files == package.bomFiles
+        }.value
+        guard unchanged else { Self.reportChange(); return false }
+        let latest = await Self.load(package, includeReceipts: uninstall)
+        guard stillCurrent(), matches(latest) else {
+            Self.reportChange()
+            return false
         }
 
-        // Check if file exists
-        if FileManager.default.fileExists(atPath: file) {
-            existingFiles.append(file)
-        } else {
-            deletedFiles.append(file)
+        // Use only the user's selection and the original identities. The undo
+        // manager checks those identities again after the authorization prompt.
+        let targets = Set(ScanPath.uniqueRoots(selected.map(Self.url)))
+        let name = uninstall ? "Package - \(package.displayName)" : "PKG-\(package.packageId)"
+        let moved = await FileManagerUndo.shared.moveReviewedFiles(
+            targets, reviewed: identities, appName: name, stillReviewing: stillCurrent)
+        guard moved == targets else {
+            Self.reportFailure()
+            return false
         }
-    }
-    
-    // Remove redundant child paths from both existing and deleted files
-    let filteredExistingFiles = removeRedundantChildPaths(existingFiles)
-    let filteredDeletedFiles = removeRedundantChildPaths(deletedFiles)
-    
-    return (filteredExistingFiles.sorted(), filteredDeletedFiles.sorted())
-}
-
-// Helper function to remove redundant child paths for known bundle types
-// This collapses bundle internals (e.g., Foo.app/Contents/...) into just the bundle (Foo.app)
-// SAFETY: Only collapses recognized bundle extensions, never arbitrary directories
-private func removeRedundantChildPaths(_ paths: [String]) -> [String] {
-    // Comprehensive list of macOS bundle types that should be collapsed
-    let bundleExtensions = [
-        // Applications & System
-        ".app", ".appex", ".xpc",
-
-        // Drivers & Kernel
-        ".kext", ".driver",
-
-        // Plugins & Components
-        ".plugin", ".bundle", ".component",
-        ".vst", ".vst3", ".au",
-
-        // Frameworks & Libraries
-        ".framework", ".dylib",
-
-        // System Services
-        ".service", ".prefPane", ".menu",
-        ".qlgenerator", ".saver", ".mdimporter",
-        ".action", ".workflow",
-
-        // Development
-        ".xcodeproj", ".xcworkspace", ".playground",
-        ".xcframework", ".dSYM",
-
-        // Miscellaneous
-        ".pkg", ".lpkg", ".clr", ".slideSaver"
-    ]
-
-    let sortedPaths = paths.sorted()
-    var result: [String] = []
-
-    for path in sortedPaths {
-        var isInsideBundle = false
-
-        // Check if this path is inside a known bundle type
-        for existingPath in result {
-            // Only treat as redundant if parent is a recognized bundle
-            let isBundle = bundleExtensions.contains { existingPath.hasSuffix($0) }
-            if isBundle && path.hasPrefix(existingPath + "/") {
-                isInsideBundle = true
-                break
+        // Keep the receipt if even one of the selected files could not be moved.
+        if uninstall && completesPackage(selected) && !receipts.isEmpty {
+            let records = Set(receipts.keys)
+            let removed = await FileManagerUndo.shared.moveReviewedFiles(
+                records, reviewed: receipts, appName: "PKG-\(package.packageId)", stillReviewing: stillCurrent)
+            guard removed == records else {
+                Self.reportFailure()
+                return false
             }
         }
-
-        if !isInsideBundle {
-            result.append(path)
-        }
+        return true
     }
 
-    return result
+    @MainActor
+    private static func reportChange() {
+        showCustomAlert(title: String(localized: "Removal Failed"),
+                        message: String(localized: "The package files changed. Review the list and confirm again."),
+                        style: .warning)
+    }
+
+    @MainActor
+    private static func reportFailure() {
+        showCustomAlert(title: String(localized: "Removal Failed"),
+                        message: String(localized: "Couldn’t move all items to Trash. Refresh to check the list."),
+                        style: .critical)
+    }
 }
 
-struct BomFileRowView: View {
+private struct BomFileRowView: View {
     let file: String
-    let exists: Bool
-    let index: Int
-    let colorScheme: ColorScheme
     let onView: () -> Void
+    let canRemove: Bool
     let onRemove: () -> Void
-    
+
     var body: some View {
-        HStack {
-            Image(systemName: exists ? "doc.text" : "doc.text.fill")
-                .font(.caption)
-                .foregroundStyle(exists ? 
-                    ThemeColors.shared(for: colorScheme).secondaryText : 
-                    ThemeColors.shared(for: colorScheme).secondaryText.opacity(0.4))
-            
-            Text(file)
-                .font(.caption)
-                .foregroundStyle(exists ? 
-                    ThemeColors.shared(for: colorScheme).primaryText : 
-                    ThemeColors.shared(for: colorScheme).secondaryText.opacity(0.5))
+        HStack(spacing: 12) {
+            Image(systemName: "doc.text").foregroundStyle(.secondary).accessibilityHidden(true)
+            Text(verbatim: file)
                 .lineLimit(1)
                 .truncationMode(.middle)
-                .strikethrough(exists ? false : true)
-            
-            Spacer()
-            
-            if exists {
-                HStack(spacing: 10) {
-                    Button("View") {
-                        onView()
-                    }
-                    .buttonStyle(.borderless)
-                    .controlSize(.mini)
-                    .foregroundStyle(.blue)
-                    .help("Show file in Finder")
-
-                    Divider().frame(height: 10)
-
-                    Button("Remove") {
-                        onRemove()
-                    }
-                    .buttonStyle(.borderless)
-                    .controlSize(.mini)
-                    .foregroundStyle(.red)
-                    .help("Delete this file")
-                }
-            } else {
-                Text("DELETED")
-                    .font(.caption2)
-                    .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText.opacity(0.4))
-                    .fontWeight(.medium)
+                .help(Text(verbatim: file))
+                .textSelection(.enabled)
+            Spacer(minLength: 0)
+            Button(action: onView) {
+                Label("Show in Finder", systemImage: "folder")
             }
+            .help("Show in Finder")
+            Button(role: .destructive, action: onRemove) {
+                Label("Move to Trash", systemImage: "trash")
+            }
+            .disabled(!canRemove)
+            .help("Move to Trash")
         }
-        .padding(.vertical, 2)
-        .background(index % 2 == 0 ? Color.clear : ThemeColors.shared(for: colorScheme).secondaryText.opacity(0.05))
-        .opacity(exists ? 1.0 : 0.6)
+        .buttonStyle(.borderless)
+        .labelStyle(.iconOnly)
+        .padding(.vertical, 5)
     }
 }
 
 // MARK: - Package Uninstall Sheet
 
-struct PackageUninstallSheet: View {
+private struct PackageUninstallSheet: View {
     let package: PackageInfo
-    let files: [String]
+    let snapshot: PackageFileReview?
     @Binding var selectedFiles: Set<String>
     let onConfirm: () -> Void
     let onCancel: () -> Void
 
     @State private var searchText = ""
-    @Environment(\.colorScheme) var colorScheme
-
-    private var filteredFiles: [String] {
-        if searchText.isEmpty {
-            return files
-        }
-        return files.filter { $0.localizedCaseInsensitiveContains(searchText) }
-    }
+    @State private var focusRequest = 0
 
     var body: some View {
+        let files = snapshot?.files ?? []
+        let canUninstall = snapshot?.canUninstall == true
+        let nested = snapshot?.includesUncheckedFiles(selectedFiles) == true
+        let matches = searchText.isEmpty ? files : files.filter { $0.localizedCaseInsensitiveContains(searchText) }
+        let visible = Set(matches)
+        let hidden = selectedFiles.subtracting(visible).count
+        let all = !visible.isEmpty && visible.isSubset(of: selectedFiles)
         StandardSheetView(
-            title: "Uninstall Package",
+            title: String(localized: "Uninstall Package"),
             width: 600,
             height: 500,
             onClose: onCancel
         ) {
-            // Content
-            VStack(spacing: 0) {
-                // Subtitle with package name
-                VStack(spacing: 8) {
-                    Text(package.displayName)
-                        .font(.headline)
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-
-                    Text("\(selectedFiles.count) of \(files.count) file\(files.count == 1 ? "" : "s") selected")
-                        .font(.caption)
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                }
-
-                // Search bar
+            VStack(spacing: 12) {
                 HStack {
-                    Image(systemName: "magnifyingglass")
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-
-                    TextField("Filter files...", text: $searchText)
-                        .textFieldStyle(.plain)
-
-                    if !searchText.isEmpty {
-                        Button {
-                            searchText = ""
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                        }
-                        .buttonStyle(.plain)
-                    }
+                    Text(verbatim: package.displayName)
+                        .font(.headline)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(Text(verbatim: package.displayName))
+                    Spacer()
+                    Text("\(selectedFiles.count) of \(files.count) selected")
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
                 }
-                .padding(.top, 12)
-
-                Divider()
-                    .padding(.top, 12)
-
-                // File list or loading state
                 if files.isEmpty {
-                    // Loading state
-                    VStack(spacing: 12) {
-                        ProgressView()
-                            .scaleEffect(1.5)
-                        Text("Loading package files...")
-                            .font(.callout)
-                            .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: 400)
-                    .frame(minHeight: 200)
+                    ProgressView("Loading package files...")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 2) {
-                            ForEach(filteredFiles, id: \.self) { file in
-                                HStack(spacing: 8) {
-                                    Button {
-                                        toggleSelection(file)
-                                    } label: {
-                                        Image(systemName: selectedFiles.contains(file) ? "checkmark.square.fill" : "square")
-                                            .foregroundStyle(selectedFiles.contains(file) ? .blue : ThemeColors.shared(for: colorScheme).secondaryText)
-                                    }
-                                    .buttonStyle(.plain)
-
-                                    Text(file)
-                                        .font(.caption)
-                                        .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-                                        .lineLimit(1)
-                                        .truncationMode(.middle)
-
-                                    Spacer()
-                                }
-                                .padding(.horizontal)
-                                .padding(.vertical, 4)
-                                .background(filteredFiles.firstIndex(of: file).map { $0 % 2 == 0 } == true ? Color.clear : ThemeColors.shared(for: colorScheme).secondaryText.opacity(0.05))
-                            }
+                    NativeSearchField(text: $searchText, placeholder: String(localized: "Filter files..."),
+                                      identifier: "package-file-search", request: focusRequest)
+                        .onReceive(NotificationCenter.default.publisher(for: .focusPackageFiles)) { _ in
+                            if NSApp.keyWindow?.identifier == .packageReview { focusRequest &+= 1 }
                         }
-                        .padding(.vertical, 8)
+                    if !canUninstall {
+                        Label("Some files could not be verified. Refresh the list before removing them.",
+                              systemImage: "exclamationmark.triangle")
+                    } else if nested {
+                        Label("Deselect folders that contain unchecked files.", systemImage: "exclamationmark.triangle")
                     }
-                    .frame(maxHeight: 400)
+                    if canUninstall && !nested && !selectedFiles.isEmpty && selectedFiles.count < files.count && hidden == 0 {
+                        Label("The receipt will be kept because some files are unchecked.", systemImage: "info.circle")
+                    }
+                    if hidden > 0 {
+                        HStack {
+                            Label("\(hidden) selected outside search", systemImage: "eye.slash")
+                            Spacer()
+                            Button("Clear Search") { searchText = "" }
+                        }
+                    }
+                    if matches.isEmpty {
+                        VStack(spacing: 10) {
+                            Text("No matching files")
+                            if hidden == 0 { Button("Clear Search") { searchText = "" } }
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        List(matches, id: \.self) { file in
+                            Toggle(isOn: Binding(
+                                get: { selectedFiles.contains(file) },
+                                set: { checked in
+                                    if checked { selectedFiles.insert(file) }
+                                    else { selectedFiles.remove(file) }
+                                }
+                            )) {
+                                Text(verbatim: file).lineLimit(1).truncationMode(.middle)
+                            }
+                            .toggleStyle(.checkbox)
+                            .disabled(!canUninstall)
+                            .help(Text(verbatim: file))
+                        }
+                        .listStyle(.inset(alternatesRowBackgrounds: true))
+                    }
                 }
             }
         } selectionControls: {
-            Button(selectedFiles.count == files.count ? "Deselect All" : "Select All") {
-                if selectedFiles.count == files.count {
-                    selectedFiles.removeAll()
+            Button {
+                if all { selectedFiles.subtract(visible) }
+                else { selectedFiles.formUnion(visible) }
+            } label: {
+                if searchText.isEmpty {
+                    Text(all ? "Deselect All" : "Select All")
                 } else {
-                    selectedFiles = Set(files)
+                    Text(all ? "Deselect Results" : "Select Results")
                 }
             }
             .buttonStyle(.borderless)
-            .disabled(files.isEmpty)
+            .disabled(matches.isEmpty || !canUninstall)
         } actionButtons: {
-            Button("Cancel") {
-                onCancel()
-            }
-            .keyboardShortcut(.cancelAction)
-
-            Button("Move to Trash") {
-                onConfirm()
-            }
-            .keyboardShortcut(.defaultAction)
-            .disabled(selectedFiles.isEmpty || files.isEmpty)
-        }
-    }
-
-    private func toggleSelection(_ file: String) {
-        if selectedFiles.contains(file) {
-            selectedFiles.remove(file)
-        } else {
-            selectedFiles.insert(file)
+            Button("Cancel", action: onCancel)
+                .keyboardShortcut(.cancelAction)
+            // Return in the search field must never confirm removal.
+            Button("Move to Trash", role: .destructive, action: onConfirm)
+                .disabled(selectedFiles.isEmpty || !canUninstall || nested || hidden != 0)
         }
     }
 }
-

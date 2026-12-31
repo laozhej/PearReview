@@ -1,3 +1,4 @@
+// Modified for the personal Pear Review build on 2026-12-29.
 //
 //  LipoSidebarView.swift
 //  Pearcleaner
@@ -10,42 +11,34 @@ import SwiftUI
 
 // Break up the sidebar into smaller components
 struct LipoSidebarView: View {
-    @EnvironmentObject var appState: AppState
-    @Environment(\.colorScheme) var colorScheme
-    @Binding var infoSidebar: Bool
     let excludedApps: Set<String>
     @Binding var prune: Bool
     @Binding var filterMinSavings: Bool
+    @Binding var showZeroPercentSavings: Bool
     let onRemoveExcluded: (String) -> Void
     let totalSpaceSaved: UInt64
-    let savingsAllApps: UInt64
+    let savingsAllApps: Int64
+    let checked: Int
+    let total: Int
 
     var body: some View {
-        if infoSidebar {
-            HStack {
-                Spacer()
-
-                VStack(alignment: .leading, spacing: 12) {
-                    LipoDescriptionSection()
-                    Divider()
-                    LipoSavingsSection(
-                        totalSpaceSaved: totalSpaceSaved, savingsAllApps: savingsAllApps)
-                    Divider()
-                    LipoExcludedAppsSection(
-                        excludedApps: excludedApps, onRemoveExcluded: onRemoveExcluded)
-                    Spacer()
-                    LipoOptionsSection(prune: $prune, filterMinSavings: $filterMinSavings)
-                }
-                .padding()
-                .frame(width: 280)
-                .ifGlassSidebar()
-                .padding([.trailing, .bottom], 20)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                LipoDescriptionSection()
+                Divider()
+                LipoSavingsSection(totalSpaceSaved: totalSpaceSaved, savingsAllApps: savingsAllApps,
+                                   checked: checked, total: total)
+                Divider()
+                LipoExcludedAppsSection(excludedApps: excludedApps, onRemoveExcluded: onRemoveExcluded)
             }
-            .background(.black.opacity(0.00000000001))
-            .transition(.move(edge: .trailing))
-            .onTapGesture {
-                infoSidebar = false
-            }
+            .padding()
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            LipoOptionsSection(prune: $prune, filterMinSavings: $filterMinSavings,
+                               showZeroPercentSavings: $showZeroPercentSavings)
+                .padding(12)
+                .background(.bar)
         }
     }
 }
@@ -53,191 +46,119 @@ struct LipoSidebarView: View {
 // Description component
 struct LipoDescriptionSection: View {
     @State private var showFullDescription = false
-    @Environment(\.colorScheme) var colorScheme
-    private let shortDescription =
-        "App lipo targets the Mach-O binaries inside your universal app bundles and removes any unused architectures..."
-    private let fullDescription =
-        "App lipo targets the Mach-O binaries inside your universal app bundles and removes any unused architectures, such as x86_64 or arm64, leaving only the architectures your computer actually supports. The list shows only universal type apps, not your full app list. After lipo, the green portion will be removed from your app's binary. It's recommended to open an app at least once before lipo to make sure macOS has cached the signature. Privileged Helper is required to perform this action on certain applications."
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private let shortDescription = String(localized: "Thinning removes architecture variants from app binaries. Back up apps first.")
+    private let fullDescription = String(localized: "The list includes apps with a native main executable, including Universal apps. Embedded frameworks may also contain both Intel and Apple silicon code. Thinning can break an app or invalidate its signature.")
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(showFullDescription ? fullDescription : shortDescription)
-                .font(.caption)
-                .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
+            Text(showFullDescription ? shortDescription + " " + fullDescription : shortDescription)
+                .font(.body)
+                .foregroundStyle(.primary)
                 .fixedSize(horizontal: false, vertical: true)
 
             Button(showFullDescription ? "Less" : "More") {
-                withAnimation(.easeInOut(duration: 0.2)) {
+                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
                     showFullDescription.toggle()
                 }
             }
-            .font(.caption2)
+            .font(.body)
             .buttonStyle(.link)
         }
     }
 }
 
 struct LipoSavingsSection: View {
-    @Environment(\.colorScheme) var colorScheme
     let totalSpaceSaved: UInt64
-    let savingsAllApps: UInt64
+    let savingsAllApps: Int64
+    let checked: Int
+    let total: Int
 
     var body: some View {
-        VStack(alignment: .leading) {
-            HStack(spacing: 0) {
-                Text("Total Saved:")
-                    .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-                Spacer()
-                Text(formatByte(size: Int64(totalSpaceSaved)).human)
-                    .foregroundStyle(.green)
+        VStack(alignment: .leading, spacing: 8) {
+            LabeledContent("Total Saved:") {
+                Text(Int64(clamping: totalSpaceSaved).formatted(.byteCount(style: .file, spellsOutZero: false)))
             }
-            HStack(spacing: 0) {
-                Text("Approximate Savings:")
-                    .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-                Spacer()
-                Text(formatByte(size: Int64(savingsAllApps)).human)
-                    .foregroundStyle(.orange)
+            LabeledContent("Approximate Savings:") {
+                if checked == 0 && total > 0 {
+                    Text(verbatim: "—")
+                } else {
+                    Text(savingsAllApps.formatted(.byteCount(style: .file, spellsOutZero: false)))
+                }
+            }
+            if checked < total {
+                Text("\(checked) of \(total) apps checked")
+                    .foregroundStyle(.secondary)
             }
         }
+        .monospacedDigit()
     }
 }
 
 // Excluded apps component
 struct LipoExcludedAppsSection: View {
     @EnvironmentObject var appState: AppState
-    @Environment(\.colorScheme) var colorScheme
     let excludedApps: Set<String>
     let onRemoveExcluded: (String) -> Void
 
-    // Create a computed property that sorts the excluded apps alphabetically
-    private var sortedExcludedApps: [String] {
-        Array(excludedApps).sorted { appPath1, appPath2 in
-            let app1 = appState.sortedApps.first(where: { $0.path.path == appPath1 })
-            let app2 = appState.sortedApps.first(where: { $0.path.path == appPath2 })
-
-            let name1 = app1?.appName ?? ""
-            let name2 = app2?.appName ?? ""
-
-            return name1.localizedCaseInsensitiveCompare(name2) == .orderedAscending
-        }
-    }
-
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("Excluded Apps")
-                .font(.subheadline)
-                .fontWeight(.medium)
-                .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
+        let available = Dictionary(appState.sortedApps.map { ($0.path.path, $0) }, uniquingKeysWith: { first, _ in first })
+        let paths = excludedApps.sorted { lhs, rhs in
+            let left = available[lhs]?.appName ?? lhs
+            let right = available[rhs]?.appName ?? rhs
+            return left.localizedStandardCompare(right) == .orderedAscending
+        }
 
-            if excludedApps.isEmpty {
-                Text("No apps excluded")
-                    .font(.caption)
-                    .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                    .italic()
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Excluded Apps").font(.headline)
+            if paths.isEmpty {
+                Text("No apps excluded").foregroundStyle(.secondary)
             } else {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 4) {
-                        ForEach(sortedExcludedApps, id: \.self) { appPath in
-                            LipoExcludedAppRow(appPath: appPath, onRemoveExcluded: onRemoveExcluded)
+                ForEach(paths, id: \.self) { path in
+                    let app = available[path]
+                    let name = app?.appName ?? (path as NSString).lastPathComponent
+                    HStack {
+                        if let icon = app?.appIcon {
+                            Image(nsImage: icon).resizable().scaledToFit()
+                                .frame(width: 20, height: 20)
+                                .accessibilityHidden(true)
                         }
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(verbatim: name)
+                            Text(verbatim: app?.appVersion ?? path).foregroundStyle(.secondary)
+                        }
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(Text(verbatim: path))
+                        Spacer()
+                        Button { onRemoveExcluded(path) } label: {
+                            Label("Remove from exclusion list", systemImage: "minus.circle")
+                        }
+                        .buttonStyle(.borderless)
+                        .labelStyle(.iconOnly)
+                        .accessibilityValue(Text(verbatim: name))
+                        .help("Remove from exclusion list")
                     }
                 }
-                .frame(maxHeight: 200)
             }
         }
     }
 }
 
-// Individual excluded app row component
-struct LipoExcludedAppRow: View {
-    @EnvironmentObject var appState: AppState
-    @Environment(\.colorScheme) var colorScheme
-    let appPath: String
-    let onRemoveExcluded: (String) -> Void
-
-    var body: some View {
-        if let appInfo = appState.sortedApps.first(where: { $0.path.path == appPath }) {
-            HStack {
-                if let appIcon = appInfo.appIcon {
-                    Image(nsImage: appIcon)
-                        .resizable()
-                        .aspectRatio(contentMode: .fit)
-                        .frame(width: 16, height: 16)
-                }
-
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(appInfo.appName)
-                        .font(.caption)
-                        .lineLimit(1)
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-                    Text(appInfo.appVersion)
-                        .font(.caption2)
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                        .lineLimit(1)
-                }
-
-                Spacer()
-
-                Button {
-                    onRemoveExcluded(appPath)
-                } label: {
-                    Image(systemName: "minus.circle")
-                        .foregroundStyle(.red)
-                }
-                .buttonStyle(.borderless)
-                .help("Remove from exclusion list")
-            }
-            .padding(8)
-            .background(ThemeColors.shared(for: colorScheme).secondaryText.opacity(0.1))
-            .cornerRadius(6)
-        }
-    }
-}
-
-// Prune toggle component
 struct LipoOptionsSection: View {
     @Binding var prune: Bool
     @Binding var filterMinSavings: Bool
-    @Environment(\.colorScheme) var colorScheme
+    @Binding var showZeroPercentSavings: Bool
 
     var body: some View {
-        HStack {
-            Text("Click to dismiss").font(.caption).foregroundStyle(
-                ThemeColors.shared(for: colorScheme).primaryText.opacity(0.5))
-            Spacer()
-            Menu {
-                Toggle(
-                    isOn: $prune,
-                    label: {
-                        Text("Remove unused languages during lipo")
-                            .font(.caption)
-                    })
-
-                Toggle(
-                    isOn: $filterMinSavings,
-                    label: {
-                        Text("Only show apps with savings of 1MB+")
-                            .font(.caption)
-                    })
-            } label: {
-                Label("Options", systemImage: "ellipsis.circle")
-            }
-            .menuStyle(.borderedButton)
-            .menuIndicator(.hidden)
-            .fixedSize()
-
+        VStack(alignment: .leading, spacing: 10) {
+            Toggle("Only show apps with savings of 1MB+", isOn: $filterMinSavings)
+            Toggle("Show apps with 0% savings", isOn: $showZeroPercentSavings)
+            Divider()
+            Toggle("Remove unused languages during lipo", isOn: $prune)
         }
-
-    }
-}
-
-struct LipoLegend: View {
-    @Environment(\.colorScheme) var colorScheme
-    var body: some View {
-        HStack {
-            RoundedRectangle(cornerRadius: 4).fill(.green).frame(width: 12, height: 12)
-            Text("Approximate Savings").foregroundStyle(
-                ThemeColors.shared(for: colorScheme).secondaryText)
-        }
+        .toggleStyle(.checkbox)
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }

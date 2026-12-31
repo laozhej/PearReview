@@ -1,137 +1,53 @@
-# Pearcleaner
+<!-- Modified for Pear Review on 2026-12-31. -->
+# Pear Review
 
-### Website
-The only legitimate website owned by me is https://itsalin.com. Anything else offering Pearcleaner downloads is either a scam or not affiliated with me.
-More details [HERE](https://www.reddit.com/r/macapps/comments/1ucstzy/psa_pearcleanercom_is_a_fake_site_pushing_macos/).
+Review files associated with a macOS app, see where a scan was incomplete, and choose what goes to the Trash. **5.4.3 (130)** is an unofficial, source-available derivative of [Pearcleaner by Alin Lupascu and contributors](https://github.com/alienator88/Pearcleaner/tree/7724df7111bff82ae243301cf701992ef05ecf19).
 
-### Project Status: On Hold
-> As you may have noticed, development on the app has basically stopped since end of 2025, so I wanted to provide some context.
->
-> Between a new job, joining a friend who is building a SaaS company, and other life priorities, I no longer have the time needed to actively maintain or continue development on the project.
->
-> Another major reason is that I previously relied on my work MacBook for development. After changing jobs, I no longer have access to a Mac device that I can use for personal development work, which means I’m currently unable to build, test, or release updates for the app.
->
-> Because of that, issue responses, feature work, PR reviews, and new releases are effectively on hold indefinitely for now.
->
-> The project is not abandoned entirely, and I’d still like to return to it someday if circumstances change. For now though, I want to be transparent that active development is no longer possible on my end.
->
-> Thank you to everyone who has used the app, reported issues, submitted ideas, or contributed. I genuinely appreciate all of the support the project has received.
+[简体中文](docs/zh-Hans.md) · [What's changed](CHANGELOG.md) · [Report format](docs/scan-report.md) · [Terms](LICENSE.md)
 
+## Build locally
 
-<br>
+Use full Xcode, Python 3.9 or later and Git on a Mac. The app targets macOS 13 or later, and the tests target 14 or later. The reference environment is Apple silicon, macOS 27.4 and Xcode 27.3. First build needs network access for the three [pinned packages](Pearcleaner.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved), including the Sparkle binary distribution.
 
-<p align="center">
-<!--    <img src="https://github.com/alienator88/Pearcleaner/assets/91337119/165f6961-f4fc-4199-bc68-580bacff6eaf" align="center" width="128" height="128" /> -->
-   <img src="https://github.com/user-attachments/assets/62cd5fcb-92d3-4d3a-9664-161a7deabd46" align="center" width="160" height="160" />
-
-   <br />
-   <strong>Status: </strong>On Hold
-   <br />
-   <strong>Version: </strong>5.4.3
-   <br />
-   <a href="https://github.com/alienator88/Pearcleaner/releases"><strong>Download</strong></a>
-    · 
-   <a href="https://github.com/alienator88/Pearcleaner/commits">Commits</a>
-  </p>
-</p>
-</br>
-
-
-A free, source-available and fair-code licensed Mac app cleaner inspired by [Freemacsoft's AppCleaner](https://freemacsoft.net/appcleaner/) and [Sun Knudsen's Privacy Guides](https://github.com/sunknudsen/guides/tree/main/archive/how-to-clean-uninstall-macos-apps-using-appcleaner-open-source-alternative) post on his app-cleaner script.
-This project was born out of wanting to learn more on how macOS deals with app installation/uninstallation and getting more Swift experience. If you have suggestions I'm open to hearing them, submit a feature request!
-
-
-### Table of Contents:
-[Features](#features) | [Screenshots](#screenshots) | [Issues](#issues) | [Requirements](#requirements) | [Download](#getting-pearcleaner) | [Translations](#translations) | [License](#license) | [Thanks](#thanks) | [Other Apps](#other-apps)
-
-<br>
-
-
-
-## Features
-### Core
-- **App Uninstall • Orphaned File Search • Development Environment Manager • File Search • Homebrew Manager • App Lipo • PKG Manager • Plugin Manager • Services Manager • Apps Updater** 
-- Drag/drop apps, CLI support, and deep link automation [view](https://github.com/alienator88/Pearcleaner/wiki/Deep-Link-Guide)
-- List or Grid view with badges for web/iOS apps
-- Finder Extension for right-click uninstall
-- Pearcleaner self-uninstall and other options
-
-### Utilities
-- Prune unused app translations, keeping only preferred languages
-- Strip unneeded architectures from universal apps without requirement of lipo binary from xcode tools
-- **Sentinel Monitor**: Automatic cleanup when apps hit Trash (~2MB RAM)
-- Export app bundles and file lists
-- Basic Steam games support
-
-### Customization
-- Theme system with custom colors
-- Include/exclude directories for searching
-- Adjustable search sensitivity
-
-## Screenshots
-
-<img src="https://github.com/user-attachments/assets/5095d30c-3665-4b24-bf00-756baac59026" align="left" width="400" />
-<img src="https://github.com/user-attachments/assets/e9841914-613e-4206-b0bd-07963bf27507" align="center" width="400" />
-<p></p>
-<img src="https://github.com/user-attachments/assets/c35258c2-2886-412c-a4c4-3c5e343e7a2c" align="left" width="400" />
-<img src="https://github.com/user-attachments/assets/e6253ce4-b1e4-4851-a2c2-46b1f1e128cb" align="center" width="400" />
-
-
-## Issues
-> [!WARNING]
-> - When submitting issues, please use the appropriate issue template corresponding with your problem [HERE](https://github.com/alienator88/Pearcleaner/issues/new/choose)
-> - Issues with no template will be closed
-> - This is a personal/hobby app, therefore the project is fairly opinionated. Opinion-based requests (e.g., “the layout would look better this way”) will not be considered.
-
-## Requirements
-> [!NOTE]
-> - Full Disk permission to search for files
-> - Privileged Helper to perform actions on system folders
-
-| macOS Version | Codename | Supported |
-|---------------|----------|-----------|
-| 13.x          | Ventura  | ✅        |
-| 14.x          | Sonoma   | ✅        |
-| 15.x          | Sequoia  | ✅        |
-| 26.x          | Tahoe    | ✅        |
-| TBD           | Beta     | ❌        |
-> Versions prior to macOS 13.0 are not supported due to missing Swift/SwiftUI APIs required by the app.
-
-## Getting Pearcleaner
-
-<details>
-  <summary>Releases</summary>
-
-Pre-compiled, always up-to-date versions are available from my [releases](https://github.com/alienator88/Pearcleaner/releases) page.
-</details>
-
-<details>
-  <summary>Homebrew</summary>
-
-You can add the app via Homebrew:
+```sh
+bash scripts/build-local.sh --check
+bash scripts/build-local.sh --optimized
+app="build/Optimized/Build/Products/Release/Pear Review.app"
+open "$app"
 ```
-brew install --cask pearcleaner
+
+This creates a locally signed app for your Mac. It does not install a background helper. The build keeps the historical executable name for compatibility. The app, settings, URL scheme and optional CLI link have separate identities from upstream.
+
+## Review a scan
+
+Choose an app and inspect the matches before moving anything. Shared data and matches based on names alone warrant extra care. A partial scan means some locations could not be checked. A missing result cannot establish that a file is absent.
+
+To try a read-only listing of the app you just built, run these commands from the project root.
+
+```sh
+app="build/Optimized/Build/Products/Release/Pear Review.app"
+cli="$app/Contents/MacOS/Pearcleaner"
+"$cli" list --summary --sensitivity strict "$app"
+"$cli" list-orphaned --summary
 ```
-</details>
 
-## Translations
-If you are able to contribute to translations for the app, please see this discussion: https://github.com/alienator88/Pearcleaner/discussions/137
+- `--summary` and **Copy Counts Only** omit paths, bundle IDs, dates and error text. A partial scan returns exit code 2. Verify even aggregate counts before sharing.
+- Plain listings and `--json` contain private paths. Use [full reports](docs/scan-report.md) only for local review or comparison. Add `--sizes` for logical byte counts.
+- `uninstall`, `uninstall-all` and `remove-orphaned` require `--apply`. Review fresh results first. A JSON file cannot authorize changes. Invoking a URL can only request inspection of one local app.
+- The UI can request macOS authorization for protected operations. The app can check for updates to other apps when requested. Automatic checks at launch are opt-in. Mac App Store updates open Apple's App Store.
 
-## License
-> [!IMPORTANT]
-> Pearcleaner is licensed under Apache 2.0 with [Commons Clause](https://commonsclause.com/). This means that you can do anything you'd like with the source, modify it, contribute to it, etc., but the license explicitly prohibits any form of monetization for Pearcleaner or any modified versions of it. See full license [HERE](https://github.com/alienator88/Pearcleaner/blob/main/LICENSE.md)
+## Verify the source
 
-## Thanks
+```sh
+bash scripts/ci.sh
+```
 
-- Much appreciation to [Freemacsoft's AppCleaner](https://freemacsoft.net/appcleaner/) and [Sun Knudsen's app-cleaner script](https://github.com/sunknudsen/guides/tree/main/archive/how-to-clean-uninstall-macos-apps-using-appcleaner-open-source-alternative) for the inspiration
-- [DharsanB](https://github.com/dharsanb) for sponsoring my Apple Developer account
+The same script runs in [CI](.github/workflows/ci.yml). It verifies attribution, checks the scan and selection rules, runs XCTest, builds the Release configuration, verifies signatures and exercises the CLI with a disposable app. Use a full Git clone to check upstream ancestry. Source archives skip history checks.
 
-## Some of my apps
+The local Release build uses hardened runtime and ad hoc signing. Only its main executable uses a [library validation exception](Builds/LocalAdHoc.entitlements) so it can load Sparkle without a common Developer ID team. This exception is selected by the local build script. The default app entitlements are separate. Keep local builds private. A binary release would require a distribution signing configuration, removal of that exception and Apple notarization.
 
-[Pearcleaner](https://github.com/alienator88/Pearcleaner) - An opensource app cleaner with privacy in mind
+## Origin and terms
 
-[Sentinel](https://github.com/alienator88/Sentinel) - A GUI for controlling gatekeeper status on your Mac
+[LICENSE.md](LICENSE.md) preserves the upstream **Apache License 2.0 with the Commons Clause**. The grant excludes selling the software as defined in that clause. Keep the full terms, [NOTICE](NOTICE), [third-party licenses](Licenses/) and change notices with copies. These texts are available in **Settings → About → Licenses and notices**. The [upstream project](https://github.com/alienator88/Pearcleaner) and its author do not maintain this derivative.
 
-[Viz](https://github.com/alienator88/Viz) - Utility for extracting text from images, videos, qr/barcodes
-
-[PearHID](https://github.com/alienator88/PearHID) - Remap your macOS keyboard with a simple SwiftUI frontend
+Credits include the translators listed in About, [AppCleaner](https://freemacsoft.net/appcleaner/), [Sun Knudsen’s script](https://github.com/sunknudsen/guides/tree/main/archive/how-to-clean-uninstall-macos-apps-using-appcleaner-open-source-alternative) and [DharsanB](https://github.com/dharsanb) for supporting the upstream developer account. See the [original README](https://github.com/alienator88/Pearcleaner/blob/7724df7111bff82ae243301cf701992ef05ecf19/README.md) for the original release and additional acknowledgments.

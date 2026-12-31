@@ -1,3 +1,4 @@
+// Modified for the personal Pear Review build on 2026-12-29.
 //
 //  Interface.swift
 //  Pearcleaner
@@ -6,251 +7,74 @@
 //
 
 
-import Foundation
 import SwiftUI
-import ServiceManagement
-import AlinFoundation
 
 struct InterfaceSettingsTab: View {
-    @EnvironmentObject var appState: AppState
-    @EnvironmentObject var locations: Locations
-    @EnvironmentObject var updater: Updater
-    @EnvironmentObject var permissionManager: PermissionManager
-    @EnvironmentObject var fsm: FolderSettingsManager
-    @Environment(\.colorScheme) var colorScheme
-    @AppStorage("settings.general.glass") private var glass: Bool = false
-    @AppStorage("settings.general.glassEffect") private var glassEffect: String = "Regular"
-    @AppStorage("settings.interface.animationEnabled") private var animationEnabled: Bool = true
-    @AppStorage("settings.interface.minimalist") private var minimalEnabled: Bool = true
-    @AppStorage("settings.interface.scrollIndicators") private var scrollIndicators: Bool = false
-    @AppStorage("settings.interface.multiSelect") private var multiSelect: Bool = false
-    @AppStorage("settings.interface.greetingEnabled") private var greetingEnabled: Bool = true
-    @AppStorage("settings.interface.badgeOverlaysEnabled") private var badgeOverlaysEnabled: Bool = true
-    @AppStorage("settings.interface.startupView") private var startupView: Int = CurrentPage.applications.rawValue
-    @State private var showPagePopover: Bool = false
-    @State private var hiddenPages: Set<Int> = AppState.loadHiddenPages()
+    @Environment(\.colorScheme) private var colorScheme
+    @AppStorage("settings.general.glass") private var glass = false
+    @AppStorage("settings.general.glassEffect") private var glassEffect = "Regular"
+    @AppStorage("settings.interface.animationEnabled") private var animationEnabled = true
+    @AppStorage("settings.interface.minimalist") private var minimalEnabled = true
+    @AppStorage("settings.interface.scrollIndicators") private var scrollIndicators = false
+    @AppStorage("settings.interface.multiSelect") private var multiSelect = false
+    @AppStorage("settings.interface.greetingEnabled") private var greetingEnabled = false
+    @AppStorage("settings.interface.badgeOverlaysEnabled") private var badgeOverlaysEnabled = true
+    @AppStorage("settings.interface.startupView") private var startupView = CurrentPage.applications.rawValue
+    @State private var showPagePopover = false
+    @State private var hiddenPages = AppState.loadHiddenPages()
 
     var body: some View {
-
-        VStack(spacing: 20) {
-
-            // === Appearance =================================================================================================
-            PearGroupBox(header: { Text("Appearance").foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText).font(.title2) },
-                         content: {
-                VStack {
-
-                    if #unavailable(macOS 26.0) {
-                        HStack(spacing: 0) {
-                            Image(systemName: glass ? "cube.transparent" : "cube.transparent.fill")
-                                .resizable()
-                                .scaledToFit()
-                                .frame(width: 15, height: 15)
-                                .padding(.trailing)
-                                .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-                            VStack(alignment: .leading, spacing: 5) {
-                                Text("Transparent sidebar")
-                                    .font(.callout)
-                                    .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-                            }
-                            Spacer()
-                            Toggle(isOn: $glass, label: {
-                            })
-                            .toggleStyle(SettingsToggle())
-                        }
-                        .padding(5)
-                    } else {
-                        HStack(spacing: 0) {
-                            Image(systemName: "cube.transparent")
-                                .resizable()
-                                .scaledToFit()
-                                .frame(width: 15, height: 15)
-                                .padding(.trailing)
-                                .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-                            VStack(alignment: .leading, spacing: 5) {
-                                Text("Glass Effect")
-                                    .font(.callout)
-                                    .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-                            }
-                            Spacer()
-                            Picker(selection: $glassEffect) {
-                                Text("Regular")
-                                    .tag("Regular")
-                                Text("Clear")
-                                    .tag("Clear")
-                            } label: { EmptyView() }
-                                .buttonStyle(.borderless)
-                        }
-                        .padding(5)
+        SettingsForm {
+            SettingsSection(String(localized: "Appearance")) {
+                if #unavailable(macOS 26.0) {
+                    Toggle("Transparent sidebar", isOn: $glass).toggleStyle(.switch)
+                } else if #unavailable(macOS 27.0) {
+                    Picker("Glass Effect", selection: $glassEffect) {
+                        Text("Regular").tag("Regular")
+                        Text("Clear").tag("Clear")
                     }
-
-
-
-
-                    HStack(spacing: 0) {
-                        Image(systemName: animationEnabled ? "play" : "play.slash")
-                            .resizable()
-                            .scaledToFit()
-                            .frame(width: 15, height: 15)
-                            .padding(.trailing)
-                            .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-                        VStack(alignment: .leading, spacing: 5) {
-                            Text(animationEnabled ? String(localized: "Transition animations enabled") : String(localized: "Transition animations disabled"))
-                                .font(.callout)
-                                .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-                        }
-                        Spacer()
-                        Toggle(isOn: $animationEnabled, label: {
-                        })
-                        .toggleStyle(SettingsToggle())
-                    }
-                    .padding(5)
-
-
-                    HStack(spacing: 0) {
-                        Image(systemName: scrollIndicators ? "computermouse.fill" : "computermouse")
-                            .resizable()
-                            .scaledToFit()
-                            .frame(width: 15, height: 15)
-                            .padding(.trailing)
-                            .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-                        VStack(alignment: .leading, spacing: 5) {
-                            Text(scrollIndicators ? String(localized: "Scrollbar is set to OS preference in lists") : String(localized: "Scrollbar is hidden in lists"))
-                                .font(.callout)
-                                .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-                        }
-                        Spacer()
-                        Toggle(isOn: $scrollIndicators, label: {
-                        })
-                        .toggleStyle(SettingsToggle())
-                    }
-                    .padding(5)
-
-
-                    HStack(spacing: 0) {
-                        Image(systemName: minimalEnabled ? "list.dash.header.rectangle" : "list.bullet.rectangle")
-                            .resizable()
-                            .scaledToFit()
-                            .frame(width: 15, height: 15)
-                            .padding(.trailing)
-                            .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-                        VStack(alignment: .leading, spacing: 5) {
-                            Text(minimalEnabled ? String(localized: "Simple app list enabled") : String(localized: "Simple app list disabled"))
-                                .font(.callout)
-                                .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-                        }
-                        Spacer()
-                        Toggle(isOn: $minimalEnabled, label: {
-                        })
-                        .toggleStyle(SettingsToggle())
-                    }
-                    .padding(5)
-
-
-                    HStack(spacing: 0) {
-                        Image(systemName: multiSelect ? "checkmark.square.fill" : "square")
-                            .resizable()
-                            .scaledToFit()
-                            .frame(width: 15, height: 15)
-                            .padding(.trailing)
-                            .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-                        VStack(alignment: .leading, spacing: 5) {
-                            Text(multiSelect ? String(localized: "Multi-select enabled in sidebar app list") : String(localized: "Multi-select disabled in sidebar app list"))
-                                .font(.callout)
-                                .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-                        }
-                        Spacer()
-                        Toggle(isOn: $multiSelect, label: {
-                        })
-                        .toggleStyle(SettingsToggle())
-                    }
-                    .padding(5)
-
-
-                    HStack(spacing: 0) {
-                        Image(systemName: greetingEnabled ? "hand.raised.fill" : "hand.raised")
-                            .resizable()
-                            .scaledToFit()
-                            .frame(width: 15, height: 15)
-                            .padding(.trailing)
-                            .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-                        VStack(alignment: .leading, spacing: 5) {
-                            Text(greetingEnabled ? String(localized: "Greeting enabled on main page") : String(localized: "Greeting disabled on main page"))
-                                .font(.callout)
-                                .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-                        }
-                        Spacer()
-                        Toggle(isOn: $greetingEnabled, label: {
-                        })
-                        .toggleStyle(SettingsToggle())
-                    }
-                    .padding(5)
-
-
-                    HStack(spacing: 0) {
-                        Image(systemName: badgeOverlaysEnabled ? "bell.badge.fill" : "bell.badge")
-                            .resizable()
-                            .scaledToFit()
-                            .frame(width: 15, height: 15)
-                            .padding(.trailing)
-                            .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-                        VStack(alignment: .leading, spacing: 5) {
-                            Text(badgeOverlaysEnabled ? String(localized: "Badge notification overlays enabled") : String(localized: "Badge notification overlays disabled"))
-                                .font(.callout)
-                                .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-                        }
-                        Spacer()
-                        Toggle(isOn: $badgeOverlaysEnabled, label: {
-                        })
-                        .toggleStyle(SettingsToggle())
-                    }
-                    .padding(5)
-
-
-                    HStack(spacing: 0) {
-                        Image(systemName: "arrow.uturn.forward")
-                            .resizable()
-                            .scaledToFit()
-                            .frame(width: 15, height: 15)
-                            .padding(.trailing)
-                            .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-                        Text("Startup view & page visibility")
-                            .font(.callout)
-                            .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-                        Spacer()
-                        Button(action: {
-                            showPagePopover.toggle()
-                        }) {
-                            HStack(spacing: 6) {
-                                if let currentPage = CurrentPage(rawValue: startupView) {
-                                    Image(systemName: currentPage.icon)
-                                    Text(currentPage.title)
-                                }
-                                Image(systemName: "chevron.down")
-                                    .font(.caption)
-                            }
-                            .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-                        }
-                        .buttonStyle(.borderless)
-                        .popover(isPresented: $showPagePopover, arrowEdge: .trailing) {
-                            PageVisibilityPopover(
-                                startupView: $startupView,
-                                hiddenPages: $hiddenPages,
-                                colorScheme: colorScheme
-                            )
-                        }
-                    }
-                    .padding(5)
-
                 }
-            })
+                SettingsToggleRow(item: .animations, icon: "play", value: $animationEnabled)
+                    .settingsAnchor()
+                SettingsToggleRow(item: .scrollBars, icon: "computermouse", value: $scrollIndicators)
+                    .settingsAnchor()
+                SettingsToggleRow(item: .compact, icon: "list.bullet", value: $minimalEnabled)
+                    .settingsAnchor()
+                SettingsToggleRow(item: .checkboxes, icon: "checkmark.square", value: $multiSelect)
+                    .settingsAnchor()
+                SettingsToggleRow(item: .profile, icon: "person.crop.circle", value: $greetingEnabled)
+                    .settingsAnchor()
+                SettingsToggleRow(item: .status, icon: "bell", value: $badgeOverlaysEnabled)
+                    .settingsAnchor()
+                startupPage
+                    .settingsAnchor(.startup)
+            }
 
-            PearGroupBox(header: { Text("Theme").foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText).font(.title2) }, content: {
+            SettingsSection(SettingsItem.theme.title) {
                 ThemeCustomizationView()
-            })
+                    .settingsAnchor(.theme)
+            }
         }
-
     }
 
+    private var startupPage: some View {
+        let page = CurrentPage(rawValue: startupView) ?? .applications
+        return LabeledContent(SettingsItem.startup.title) {
+            Button { showPagePopover = true } label: {
+                HStack(spacing: 6) {
+                    Label(page.title, systemImage: page.icon)
+                    Image(systemName: "chevron.down")
+                        .accessibilityHidden(true)
+                }
+            }
+            .buttonStyle(.bordered)
+            .accessibilityLabel(Text(SettingsItem.startup.title))
+            .accessibilityValue(Text(page.title))
+            .popover(isPresented: $showPagePopover) {
+                PageVisibilityPopover(startupView: $startupView, hiddenPages: $hiddenPages, colorScheme: colorScheme)
+            }
+        }
+    }
 }
 
 // MARK: - Page Visibility Popover
@@ -290,6 +114,9 @@ struct PageVisibilityPopover: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel(Text(page.title))
+                    .accessibilityAddTraits(isStartupPage ? .isSelected : [])
+                    .accessibilityHint("Set as startup page")
                     .help("Set as startup page")
 
                     Spacer()
@@ -304,18 +131,20 @@ struct PageVisibilityPopover: View {
                         AppState.saveHiddenPages(hiddenPages)
                     }) {
                         Image(systemName: isHidden ? "eye.slash.fill" : "eye.fill")
-                            .foregroundStyle(isHidden ? ThemeColors.shared(for: colorScheme).secondaryText.opacity(0.5) : ThemeColors.shared(for: colorScheme).accent)
+                            .foregroundStyle(isHidden ? ThemeColors.shared(for: colorScheme).secondaryText : ThemeColors.shared(for: colorScheme).accent)
                     }
                     .buttonStyle(.plain)
                     .disabled(!isHidden && (visiblePageCount <= 1 || isStartupPage))
+                    .accessibilityLabel(isHidden ? Text("Show page") : Text("Hide page"))
+                    .accessibilityValue(Text(page.title))
+                    .accessibilityHint(isStartupPage ? Text("Cannot hide active startup page") : Text(verbatim: ""))
                     .help(isHidden ? "Show page" : (isStartupPage ? "Cannot hide active startup page" : "Hide page"))
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
-                .opacity(isHidden ? 0.5 : 1.0)
             }
         }
-        .frame(width: 200)
+        .frame(minWidth: 220, maxWidth: 340)
         .padding(.vertical, 8)
     }
 }

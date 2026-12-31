@@ -1,3 +1,4 @@
+// Modified for the personal Pear Review build on 2026-12-31.
 //
 //  PearcleanerApp.swift
 //  Pearcleaner
@@ -13,27 +14,25 @@ import AlinFoundation
 struct PearcleanerApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
     //MARK: ObservedObjects
-    @ObservedObject var appState = AppState.shared
-    @ObservedObject private var permissionManager = PermissionManagerLocal.shared
-    @ObservedObject private var helperToolManager = HelperToolManager.shared
+    private let appState: AppState
+    private let permissionManager: PermissionManagerLocal
     //MARK: StateObjects
     @StateObject var locations = Locations()
     @StateObject var fsm = FolderSettingsManager.shared
-    @StateObject private var updater = Updater(owner: "alienator88", repo: "Pearcleaner")
+    @StateObject private var updater = PersonalUpdater()
 
     init() {
-        //MARK: GUI or CLI launch mode.
+        // CLI listings must not inspect Finder extension state or repair GUI preferences.
         handleLaunchMode()
-
-        //MARK: Initialize password request handler for SUDO_ASKPASS IPC
-        _ = PasswordRequestHandler.shared
+        self.appState = .shared
+        self.permissionManager = .shared
 
         //MARK: Pre-load apps data during app initialization (use streaming for fast initial load)
         let folderPaths = FolderSettingsManager.shared.folderPaths
         loadApps(folderPaths: folderPaths, useStreaming: true)
 
         //MARK: Pre-load volume information
-        AppState.shared.loadVolumeInfo()
+        appState.loadVolumeInfo()
 
     }
 
@@ -50,8 +49,10 @@ struct PearcleanerApp: App {
         }
         .windowStyle(.hiddenTitleBar)
         .windowToolbarStyle(.unified)
+        .defaultSize(width: 1040, height: 710)
         .windowResizability(.contentMinSize)
         .commands {
+            SidebarCommands()
             AppCommands(appState: appState, locations: locations, fsm: fsm, updater: updater)
         }
     }
@@ -84,8 +85,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         ensureApplicationSupportFolderExists()
 
-        cleanupPearcleanerTempDirs()
-
     }
 
     func applicationWillTerminate(_ notification: Notification) {}
@@ -114,7 +113,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         // Open deep link for each app - DeeplinkManager will queue and process them sequentially
         for appURL in appURLs {
-            if let deepLinkURL = URL(string: "pear://com.alienator88.Pearcleaner?path=\(appURL.path.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? appURL.path)") {
+            if let deepLinkURL = ReviewLink.make(appURL) {
                 NSWorkspace.shared.open(deepLinkURL)
             }
         }

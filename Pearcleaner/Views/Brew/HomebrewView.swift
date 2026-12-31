@@ -1,3 +1,4 @@
+// Modified for the personal Pear Review build on 2026-12-30.
 //
 //  HomebrewView.swift
 //  Pearcleaner
@@ -33,133 +34,86 @@ struct HomebrewView: View {
     @ObservedObject private var brewController = HomebrewController.shared
     @ObservedObject private var consoleManager = GlobalConsoleManager.shared
     @EnvironmentObject var appState: AppState
-    @Environment(\.colorScheme) var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.controlActiveState) private var activeState
     @State private var selectedSection: HomebrewViewSection = .browse
-    @State private var isLoadingInitialData: Bool = false
+    @State private var focusAfterSwitch = false
     @State private var drawerOpen: Bool = false
     @State private var selectedPackage: HomebrewSearchResult?
-    @State private var selectedPackageIsCask: Bool = false
     @AppStorage("settings.interface.animationEnabled") private var animationEnabled: Bool = true
 
+    private var sectionPicker: some View {
+        Picker("Homebrew", selection: $selectedSection) {
+            ForEach(HomebrewViewSection.allCases, id: \.self) { section in
+                Label(section == .taps ? "Package sources" : LocalizedStringKey(section.rawValue), systemImage: section.icon)
+                    .tag(section)
+            }
+        }
+        .labelsHidden()
+    }
+
     var body: some View {
+        let installed = brewController.isInstalled
         VStack(spacing: 0) {
-            if !HomebrewController.shared.isInstalled {
-                // Show message when Homebrew is not installed
-                VStack(spacing: 20) {
-                    Spacer()
-                    Image(systemName: "exclamationmark.triangle")
-                        .font(.system(size: 60))
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-
-                    Text("Homebrew Not Installed")
-                        .font(.title)
-                        .fontWeight(.bold)
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-
-                    Text("Homebrew is not installed on your system. This feature requires Homebrew to manage packages.")
-                        .font(.callout)
-                        .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 40)
-
-                    Button {
-                        if let url = URL(string: "https://brew.sh") {
-                            NSWorkspace.shared.open(url)
-                        }
-                    } label: {
-                        Text("Install Homebrew")
-                            .font(.callout)
+            if !installed {
+                VStack(spacing: 12) {
+                    Text("Homebrew Not Installed").font(.title2.weight(.semibold))
+                    if let url = URL(string: "https://brew.sh") {
+                        Link("Install Homebrew", destination: url)
+                            .buttonStyle(.borderedProminent)
                     }
-                    .buttonStyle(.borderedProminent)
-
-                    Spacer()
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                // Normal Homebrew view content
-                ZStack {
-                    VStack(spacing: 0) {
-                        // Section Picker
-                        HStack {
-                            Spacer()
-                            Picker("", selection: $selectedSection) {
-                                ForEach(HomebrewViewSection.allCases, id: \.self) { section in
-                                    Label(section.rawValue, systemImage: section.icon)
-                                        .tag(section)
-                                }
-                            }
-                            .labelsHidden()
-                            .pickerStyle(.segmented)
-                            .fixedSize()
-                            .disabled(isLoadingInitialData)
-                            .opacity(isLoadingInitialData ? 0.5 : 1.0)
-                            Spacer()
+                VStack(spacing: 0) {
+                    if #unavailable(macOS 27) {
+                        ViewThatFits(in: .horizontal) {
+                            sectionPicker.pickerStyle(.segmented).fixedSize()
+                            sectionPicker.pickerStyle(.menu)
                         }
                         .padding(.horizontal, 20)
-                        .padding(.top, 10)
-                        .padding(.bottom, 5)
+                        .padding(.vertical, 10)
+                    }
 
-
-                        // Section Content
-                        Group {
-                            switch selectedSection {
-                            case .browse:
-                                SearchInstallSection(
-                                    onPackageSelected: { package, isCask in
-                                        selectedPackage = package
-                                        selectedPackageIsCask = isCask
-                                        withAnimation(.spring(response: 0.4, dampingFraction: 0.8)) {
-                                            drawerOpen = true
-                                        }
-                                    }
-                                )
-                            case .taps:
-                                TapManagementSection()
-                            case .autoUpdate:
-                                AutoUpdateSection()
-                            case .maintenance:
-                                MaintenanceSection()
-                            }
-                        }
-                        .transition(.opacity)
-                        .animation(animationEnabled ? .easeInOut(duration: 0.2) : .none, value: selectedSection)
-
-                        // Console View (inset at bottom of VStack)
-                        if consoleManager.showConsole {
-                            GlobalConsoleView(
-                                output: consoleManager.consoleOutput,
-                                height: $consoleManager.consoleHeight,
-                                onClear: {
-                                    Task { @MainActor in
-                                        consoleManager.clearOutput()
-                                    }
-                                }
-                            )
-                            .frame(height: consoleManager.consoleHeight)
-                            .transition(.move(edge: .bottom))
+                    // Section Content
+                    Group {
+                        switch selectedSection {
+                        case .browse:
+                            SearchInstallSection(inspectedPackage: $selectedPackage, inspectorVisible: $drawerOpen)
+                        case .taps:
+                            TapManagementSection()
+                        case .autoUpdate:
+                            AutoUpdateSection()
+                        case .maintenance:
+                            MaintenanceSection()
                         }
                     }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-                    // Package Details Sidebar (overlays entire view)
-                    PackageDetailsSidebar(
-                        drawerOpen: $drawerOpen,
-                        package: selectedPackage,
-                        isCask: selectedPackageIsCask,
-                        onClose: {
-                            withAnimation(.spring(response: 0.4, dampingFraction: 0.8)) {
-                                drawerOpen = false
-                            }
-                        }
-                    )
-                    .padding([.trailing, .bottom], 20)
+                    .transition(.opacity)
+                    .animation(animationEnabled && !reduceMotion ? .easeInOut(duration: 0.2) : .none, value: selectedSection)
                 }
-                .animation(
-                    animationEnabled ? .spring(response: 0.35, dampingFraction: 0.8) : .none,
-                    value: drawerOpen)
-                .animation(
-                    .spring(response: 0.4, dampingFraction: 0.8),
-                    value: consoleManager.showConsole)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .utilityInspector(isPresented: $drawerOpen, idealWidth: 320) {
+                    if let selectedPackage {
+                        PackageDetailsSidebar(package: selectedPackage, isCask: selectedPackage.isCask) {
+                            drawerOpen = false
+                        }
+                    }
+                }
+                .onChange(of: selectedSection) { section in
+                    drawerOpen = false
+                    selectedPackage = nil
+                    if focusAfterSwitch && section == .browse {
+                        focusAfterSwitch = false
+                        DispatchQueue.main.async {
+                            NotificationCenter.default.post(name: .focusUtilitySearch, object: nil)
+                        }
+                    }
+                }
+                .onReceive(NotificationCenter.default.publisher(for: .focusUtilitySearch)) { _ in
+                    guard activeState == .key, selectedSection != .browse else { return }
+                    focusAfterSwitch = true
+                    selectedSection = .browse
+                }
                 .task {
                     // Load other data in parallel (installed packages loaded in SearchInstallSection)
                     async let taps: Void = brewManager.loadTaps()
@@ -172,6 +126,7 @@ struct HomebrewView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("HomebrewViewShouldRefresh"))) { _ in
+            guard brewController.isInstalled, !brewController.isOperationRunning else { return }
             Task {
                 switch selectedSection {
                 case .browse:
@@ -187,34 +142,15 @@ struct HomebrewView: View {
             }
         }
         .toolbar {
-            TahoeToolbarItem(placement: .navigation) {
-                HStack {
-                    VStack(alignment: .leading) {
-                        Text("Homebrew Manager")
-                            .foregroundStyle(ThemeColors.shared(for: colorScheme).primaryText)
-                            .font(.title2)
-                            .fontWeight(.bold)
-                        Text("Manage Homebrew packages, taps, and maintenance")
-                            .font(.callout)
-                            .foregroundStyle(ThemeColors.shared(for: colorScheme).secondaryText)
-                    }
-
+            if #available(macOS 27, *), installed {
+                ToolbarItem(placement: .principal) {
+                    sectionPicker.pickerStyle(.segmented)
+                        .labelStyle(.titleOnly)
+                        .controlSize(.regular)
+                        .accessibilityIdentifier("homebrew-sections")
                 }
-
             }
-
-            ToolbarItem { Spacer() }
-
-            TahoeToolbarItem(isGroup: true) {
-                Button {
-                    withAnimation(.spring(response: 0.4, dampingFraction: 0.8)) {
-                        consoleManager.showConsole.toggle()
-                    }
-                } label: {
-                    Label("Console", systemImage: consoleManager.showConsole ? "terminal.fill" : "terminal")
-                }
-                .help("Toggle console output")
-
+            ToolbarItemGroup(placement: .primaryAction) {
                 if brewController.isOperationRunning {
                     Button {
                         brewController.cancelOperation()
@@ -222,8 +158,9 @@ struct HomebrewView: View {
                         Label("Stop", systemImage: "stop.circle")
                     }
                     .help("Cancel running Homebrew operation")
-                } else {
+                } else if installed {
                     Button {
+                        guard brewController.isInstalled, !brewController.isOperationRunning else { return }
                         Task {
                             switch selectedSection {
                             case .browse:
@@ -245,12 +182,14 @@ struct HomebrewView: View {
                             }
                         }
                     } label: {
-                        Label("Refresh", systemImage: "arrow.counterclockwise")
+                        Label("Refresh", systemImage: "arrow.clockwise")
                     }
-                    .help("Refresh \(selectedSection.rawValue.lowercased()) data")
+                    .help("Refresh")
                 }
             }
+            WindowPanels()
         }
+        .onAppear { brewController.consoleEnabled = consoleManager.showConsole }
         .onChange(of: consoleManager.showConsole) { newValue in
             Task { @MainActor in
                 brewController.consoleEnabled = newValue
