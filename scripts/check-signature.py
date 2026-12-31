@@ -19,6 +19,13 @@ def check(executable, allowed):
 
 
 app = Path(sys.argv[1])
+source = Path(__file__).resolve().parents[1]
+for path in (app / "Contents/MacOS/Pearcleaner", app / "Contents/MacOS/PearcleanerSentinel",
+             app / "Contents/PlugIns/FinderOpen.appex/Contents/MacOS/FinderOpen"):
+    binary = path.read_bytes()
+    for directory in (source, Path.home()):
+        if directory.parent != directory and (str(directory) + "/").encode() in binary:
+            raise SystemExit(f"Local build paths found in {path.name}")
 check(app, [{"com.apple.security.cs.disable-library-validation": True}])
 check(app / "Contents/PlugIns/FinderOpen.appex", [{"com.apple.security.app-sandbox": True}])
 check(app / "Contents/MacOS/PearcleanerSentinel", [

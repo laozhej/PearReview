@@ -75,7 +75,10 @@ elif [[ "$mode" == --optimized ]]; then
     configuration=Release
     # Locally signed Sparkle and the app lack a common Developer ID team.
     # Do not upload this local build as a signed or notarized download.
-    settings+=(ONLY_ACTIVE_ARCH=YES SWIFT_OPTIMIZATION_LEVEL=-O SWIFT_COMPILATION_MODE=wholemodule ENABLE_HARDENED_RUNTIME=YES CODE_SIGN_INJECT_BASE_ENTITLEMENTS=NO)
+    settings+=(ONLY_ACTIVE_ARCH=YES SWIFT_OPTIMIZATION_LEVEL=-O SWIFT_COMPILATION_MODE=wholemodule)
+    settings+=(ENABLE_HARDENED_RUNTIME=YES CODE_SIGN_INJECT_BASE_ENTITLEMENTS=NO)
+    # Do not encode this Mac's source and object file names in the local app.
+    settings+=(GCC_GENERATE_DEBUGGING_SYMBOLS=NO DEBUG_INFORMATION_FORMAT=dwarf SWIFT_SERIALIZE_DEBUGGING_OPTIONS=NO)
 
 fi
 
