@@ -5,6 +5,9 @@ Review files associated with a macOS app, see where a scan was incomplete, and c
 
 [简体中文](docs/zh-Hans.md) · [What's changed](CHANGELOG.md) · [Report format](docs/scan-report.md) · [Terms](LICENSE.md)
 
+> [!IMPORTANT]
+> **Non-commercial fork.** The [original author](https://github.com/alienator88/Pearcleaner/blob/7724df7111bff82ae243301cf701992ef05ecf19/README.md#license) prohibits monetizing Pearcleaner or any modified version, including Pear Review. This preview is free of charge. Keep the [full Apache 2.0 license with Commons Clause](LICENSE.md) and [notices](NOTICE) with every copy.
+
 ## Build locally
 
 Use full Xcode, Python 3.9 or later and Git on a Mac. The app targets macOS 13 or later, and the tests target 14 or later. The reference environment is Apple silicon, macOS 27.4 and Xcode 27.3. First build needs network access for the three [pinned packages](Pearcleaner.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved), including the Sparkle binary distribution.

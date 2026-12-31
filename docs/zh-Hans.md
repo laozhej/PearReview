@@ -2,6 +2,9 @@
 
 从 [Alin Lupascu 和贡献者维护的 Pearcleaner](https://github.com/alienator88/Pearcleaner/tree/7724df7111bff82ae243301cf701992ef05ecf19) 派生的非官方 macOS 应用。选择应用后可以核对关联文件，查看哪些位置无法读取，确认后再将所选文件移到废纸篓。原作者不负责这个分支的维护与支持。
 
+> [!IMPORTANT]
+> **本分支仅作非商业用途。** [原作者](https://github.com/alienator88/Pearcleaner/blob/7724df7111bff82ae243301cf701992ef05ecf19/README.md#license)明确禁止将 Pearcleaner 及其任何修改版变现，包括 Pear Review。本预览版免费提供。再分发时请随附[完整许可及 Commons Clause](../LICENSE.md)和[署名与修改声明](../NOTICE)。
+
 ## 在 Mac 上构建
 
 需要完整版 Xcode、Git 和 Python 3.9 或更新版本。首次构建会下载三个锁定版本的 Swift 包，其中 Sparkle 包含预编译框架。应用的最低部署版本为 macOS 13，测试目标为 macOS 14。本地参考环境是 Apple 芯片、macOS 27.4 和 Xcode 27.3。
@@ -33,4 +36,4 @@ cli="$app/Contents/MacOS/Pearcleaner"
 
 完整验证运行 `bash scripts/ci.sh`。Git 仓库需包含上游历史，解压的源码包会跳过历史校验。[报告格式](scan-report.md)及[版本变化](../CHANGELOG.md)列出兼容性和复测方法。
 
-本分支延续上游的 [Apache 2.0 附 Commons Clause 条款](../LICENSE.md)。该授权排除条款定义的销售行为。分发时请保留完整许可、[来源与修改说明](../NOTICE)和[第三方许可](../Licenses/)。
+[第三方依赖的许可](../Licenses/)也随源码和应用一并提供。

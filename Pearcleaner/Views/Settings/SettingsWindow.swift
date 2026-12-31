@@ -1,4 +1,4 @@
-// Modified for the personal Pear Review build on 2026-12-30.
+// Modified for Pear Review on 2026-12-31. Keep attribution in About without a funding button.
 //
 //  SettingsWindow.swift
 //  Pearcleaner
@@ -342,15 +342,6 @@ struct SettingsView: View {
                 .keyboardShortcut("]", modifiers: .command)
                 .disabled(!history.canGoForward)
                 .help("Forward")
-            }
-        }
-
-        ToolbarItemGroup(placement: .primaryAction) {
-            if windowReady && selectedTab == .about {
-                Link(destination: URL(string: "https://github.com/sponsors/alienator88")!) {
-                    Label("Sponsor", systemImage: "heart")
-                }
-                .help("Sponsor")
             }
         }
     }

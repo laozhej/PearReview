@@ -4,6 +4,7 @@ The upstream source is [Pearcleaner 5.4.3 at 7724df7](https://github.com/alienat
 
 ## 5.4.3 (130)
 
+- Document the upstream prohibition on monetizing modified versions. Remove the sponsorship shortcut from Settings and retain the upstream attribution and license viewer.
 - Adopt the Pear Review name, app icon, bundle identifiers, `pear-review` link scheme and separate settings. Retain the upstream source history and licensing terms.
 - Add count-only summaries to review windows and CLI listings. The full report stays at schema version 1.
 - Require `--apply` for file-changing commands. Refuse ambiguous or running application targets. Limit external links to inspection of one local application.

@@ -11,7 +11,10 @@ build settings. Original source credits are retained.
 
 This derivative is subject to Apache License 2.0 with the Commons Clause
 condition in LICENSE.md, including the restriction on selling the software.
-It is not an official release by the original author.
+The original author prohibits monetization of Pearcleaner and modified
+versions. Pear Review is a free, non-commercial fork. It is not an official
+release by the original author.
+https://github.com/alienator88/Pearcleaner/blob/7724df7111bff82ae243301cf701992ef05ecf19/README.md#license
 
 Further personal modifications add macOS 27 permission compatibility, direct
 bundle discovery, deferred metadata loading, per-app architecture detection,
@@ -64,6 +67,8 @@ build checks cover the release changes. Archive exports use private TAR files,
 the Finder extension drops blanket disk-read access, and app-menu removal
 is restricted to the reviewed running bundle. Local Release builds use
 hardened runtime with a main-app library exception for ad hoc signing.
+The public preview omits the sponsorship button and retains the upstream
+project link and the full license and credit texts in Settings.
 
 Included software and source acknowledgments
 

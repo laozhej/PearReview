@@ -35,6 +35,10 @@ def main():
     notice = (ROOT / "NOTICE").read_text()
     require(BASE in notice and text.split("Licensor: alienator88", 1)[0] + "Licensor: alienator88" in notice,
             "The upstream revision and complete Commons Clause notice are required")
+    policy = f"https://github.com/alienator88/Pearcleaner/blob/{BASE}/README.md#license"
+    for path, warning in (("README.md", "Non-commercial"), ("docs/zh-Hans.md", "非商业"), ("NOTICE", "non-commercial")):
+        contents = (ROOT / path).read_text(encoding="utf-8")
+        require(policy in contents and warning in contents, f"Check upstream monetization notice in {path}")
     credit_view = (ROOT / "Pearcleaner/Views/Settings/LicenseDocument.swift").read_text()
     require(f"alienator88/Pearcleaner/tree/{BASE}" in credit_view, "Check the in-app upstream link")
     pins = json.loads(LOCK.read_text())["pins"]
