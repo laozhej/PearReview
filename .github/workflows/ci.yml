@@ -5,18 +5,25 @@ on:
   pull_request:
   workflow_dispatch:
     inputs:
-      xcode_27:
-        description: Use the macOS 27 image with Xcode 27
-        required: false
-        type: boolean
-        default: false
+      platform:
+        description: macOS build environment
+        type: choice
+        required: true
+        default: macos-26-intel
+        options:
+          - macos-26-intel
+          - macos-26
+          - xcode-27
 
 permissions:
   contents: read
 
 jobs:
   verify:
-    runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.xcode_27 && 'xcode-27' || 'macos-26' }}
+    runs-on: >-
+      ${{ inputs.platform == 'xcode-27' && 'xcode-27' ||
+          inputs.platform == 'macos-26' && 'macos-26' ||
+          'macos-26-intel' }}
     timeout-minutes: 38
     steps:
       - name: Check out sources
