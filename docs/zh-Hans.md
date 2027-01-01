@@ -34,6 +34,6 @@ cli="$app/Contents/MacOS/Pearcleaner"
 
 ## 测试与许可
 
-完整验证运行 `bash scripts/ci.sh`。Git 仓库需包含上游历史，解压的源码包会跳过历史校验。[报告格式](scan-report.md)及[版本变化](../CHANGELOG.md)列出兼容性和复测方法。
+完整验证运行 `bash scripts/ci.sh`。分支、标签和拉取请求在 macOS 26 上执行该脚本。在 GitHub Actions 中手动运行工作流时可勾选 Xcode 27，在 macOS 27 上执行同一套检查。Git 仓库需包含上游历史，解压的源码包会跳过历史校验。[报告格式](scan-report.md)及[版本变化](../CHANGELOG.md)列出兼容性和复测方法。
 
 [第三方依赖的许可](../Licenses/)也随源码和应用一并提供。

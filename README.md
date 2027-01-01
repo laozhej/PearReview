@@ -45,7 +45,7 @@ cli="$app/Contents/MacOS/Pearcleaner"
 bash scripts/ci.sh
 ```
 
-The same script runs in [CI](.github/workflows/ci.yml). It verifies attribution, checks the scan and selection rules, runs XCTest, builds the Release configuration, verifies signatures and exercises the CLI with a disposable app. Use a full Git clone to check upstream ancestry. Source archives skip history checks.
+Pushes, tags and pull requests run this script on macOS 26 in [GitHub Actions](.github/workflows/ci.yml). For a macOS 27 run, choose **Run workflow** and enable the Xcode 27 option. Both environments use the same checks. It verifies attribution, checks the scan and selection rules, runs XCTest, builds the Release configuration, verifies signatures and exercises the CLI with a disposable app. Use a full Git clone to check upstream ancestry. Source archives skip history checks.
 
 The local Release build uses hardened runtime and ad hoc signing. Only its main executable uses a [library validation exception](Builds/LocalAdHoc.entitlements) so it can load Sparkle without a common Developer ID team. This exception is selected by the local build script. The default app entitlements are separate. Keep local builds private. A binary release would require a distribution signing configuration, removal of that exception and Apple notarization.
 

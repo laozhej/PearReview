@@ -4,13 +4,19 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+    inputs:
+      xcode_27:
+        description: Use the macOS 27 image with Xcode 27
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
   verify:
-    runs-on: xcode-27
+    runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.xcode_27 && 'xcode-27' || 'macos-26' }}
     timeout-minutes: 38
     steps:
       - name: Check out sources
