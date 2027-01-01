@@ -1,5 +1,5 @@
 // Personal Pear Review additions. Distributed under LICENSE.md.
-// Modified for the personal Pear Review build on 2026-12-30.
+// Modified for the personal Pear Review build on 2027-01-01.
 
 import AppKit
 import SwiftUI
@@ -41,15 +41,24 @@ final class NativeControlTests: XCTestCase {
         return nil
     }
 
-    @MainActor private func split(width: CGFloat, sidebarWidth: CGFloat) -> NSSplitView {
+    @MainActor private func split(width: CGFloat, sidebarWidth: CGFloat,
+                                  attach: (NSSplitView) -> Void) -> NSSplitView {
         let split = NSSplitView(frame: NSRect(x: 0, y: 0, width: width, height: 300))
         split.isVertical = true
         split.dividerStyle = .thin
         let sidebar = NSView(frame: NSRect(x: 0, y: 0, width: sidebarWidth, height: 300))
-        let content = NSView(frame: NSRect(x: 0, y: 0, width: width - sidebarWidth - 1, height: 300))
+        // Start with non-overlapping panes. AppKit can reorder overlapping
+        // views on first layout, especially when the inspector is narrower.
+        let contentX = sidebarWidth + split.dividerThickness
+        let content = NSView(frame: NSRect(x: contentX, y: 0, width: width - contentX, height: 300))
         split.addArrangedSubview(sidebar)
         split.addArrangedSubview(content)
+        attach(split)
+        split.layoutSubtreeIfNeeded()
+        split.adjustSubviews()
         split.setPosition(sidebarWidth, ofDividerAt: 0)
+        XCTAssertTrue(split.arrangedSubviews.first === sidebar)
+        XCTAssertEqual(sidebar.frame.width, sidebarWidth, accuracy: 1)
         return split
     }
 
@@ -137,8 +146,7 @@ final class NativeControlTests: XCTestCase {
         let host = window()
         defer { host.close() }
         host.setContentSize(NSSize(width: 1040, height: 300))
-        let columns = split(width: 1040, sidebarWidth: 252)
-        host.contentView = columns
+        let columns = split(width: 1040, sidebarWidth: 252) { host.contentView = $0 }
         let sidebar = try XCTUnwrap(columns.arrangedSubviews.first)
         XCTAssertEqual(sidebar.frame.width, 252, accuracy: 1)
         let marker = SidebarWidthRestorer.Anchor(frame: sidebar.bounds)
@@ -162,12 +170,13 @@ final class NativeControlTests: XCTestCase {
         let host = window()
         defer { host.close() }
         host.setContentSize(NSSize(width: 1040, height: 300))
-        let outer = split(width: 1040, sidebarWidth: 750)
-        host.contentView = outer
+        let outer = split(width: 1040, sidebarWidth: 750) { host.contentView = $0 }
         let pane = try XCTUnwrap(outer.arrangedSubviews.first)
-        let inner = split(width: pane.bounds.width, sidebarWidth: 245)
-        pane.addSubview(inner)
+        let inner = split(width: pane.bounds.width, sidebarWidth: 245) { pane.addSubview($0) }
         let sidebar = try XCTUnwrap(inner.arrangedSubviews.first)
+        await afterAttachment()
+        XCTAssertEqual(pane.frame.width, 750, accuracy: 1)
+        XCTAssertEqual(sidebar.frame.width, 245, accuracy: 1)
         let marker = SidebarWidthRestorer.Anchor(frame: sidebar.bounds)
         marker.preferred = 355
         // An anchor in the detail pane must not walk on to the outer split.
@@ -185,7 +194,6 @@ final class NativeControlTests: XCTestCase {
 
     @MainActor
     func testNativeSearchSurvivesAppearanceAndWidthChanges() async throws {
-        guard #available(macOS 27, *) else { throw XCTSkip("Requires the macOS 27 control metrics") }
         let host = window()
         defer { host.close() }
         let content = NSHostingView(rootView:
@@ -199,9 +207,16 @@ final class NativeControlTests: XCTestCase {
             let field = try XCTUnwrap(search(in: content))
             field.appearance = NSAppearance(named: appearance)
             field.layoutSubtreeIfNeeded()
-            XCTAssertEqual(field.frame.height, 28, accuracy: 0.5)
+            if #available(macOS 27, *) {
+                XCTAssertEqual(field.frame.height, 28, accuracy: 0.5)
+                XCTAssertEqual(field.controlSize, .large)
+            } else {
+                let native = NSSearchField()
+                native.appearance = field.appearance
+                XCTAssertEqual(field.controlSize, native.controlSize)
+                XCTAssertEqual(field.frame.height, native.intrinsicContentSize.height, accuracy: 0.5)
+            }
             XCTAssertEqual(field.frame.width, CGFloat(width - 20), accuracy: 1)
-            XCTAssertEqual(field.controlSize, .large)
             XCTAssertEqual(field.stringValue, "程序")
             XCTAssertEqual(field.placeholderString, "查找")
             XCTAssertEqual(field.accessibilityIdentifier(), "sidebar-search")
